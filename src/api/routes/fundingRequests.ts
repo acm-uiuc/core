@@ -7,10 +7,14 @@ import { NotImplementedError } from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import { assertAuthenticated } from "api/authenticated.js";
 import {
+  fundingRequestDetail,
+  fundingRequestHistoryResponse,
   fundingRequestListQuery,
   fundingRequestListResponse,
 } from "common/types/fundingRequest.js";
 import {
+  getAccessibleFundingRequest,
+  getFundingRequestHistory,
   getFundingRequestScope,
   listFundingRequests,
 } from "api/functions/fundingRequests.js";
@@ -90,22 +94,40 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // GET /fundingRequests/:requestId — view one funding request
+  // GET /fundingRequests/:requestId — view one funding request.
+  // Same access rule as the list: view-all users see any request, org leads
+  // only see their own orgs' requests. Anything else is a 404.
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
     "/:requestId",
     {
       schema: withRoles(
-        [],
+        [AppRoles.FUNDING_REQUEST_VIEW_ALL, AppRoles.AT_LEAST_ONE_ORG_MANAGER],
         withTags(["Funding Requests"], {
           summary: "Get a single funding request.",
           params: requestIdParams,
+          response: {
+            200: {
+              description: "The funding request.",
+              content: {
+                "application/json": { schema: fundingRequestDetail },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const fundingRequest = await getAccessibleFundingRequest({
+        requestId: request.params.requestId,
+        username: request.username,
+        userRoles: request.userRoles,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        url: request.url,
+      });
+      return reply.status(200).send(fundingRequest);
+    }),
   );
 
   // PATCH /fundingRequests/:requestId — edit request info (requester, treasurer)
@@ -144,22 +166,44 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     },
   );
 
-  // GET /fundingRequests/:requestId/history — view edit history
+  // GET /fundingRequests/:requestId/history — every status change, oldest first.
+  // Uses the same access check as GET /:requestId.
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
     "/:requestId/history",
     {
       schema: withRoles(
-        [],
+        [AppRoles.FUNDING_REQUEST_VIEW_ALL, AppRoles.AT_LEAST_ONE_ORG_MANAGER],
         withTags(["Funding Requests"], {
-          summary: "Get the edit history of a funding request.",
+          summary: "Get the history of a funding request.",
           params: requestIdParams,
+          response: {
+            200: {
+              description: "The request's history, oldest first.",
+              content: {
+                "application/json": { schema: fundingRequestHistoryResponse },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const { requestId } = request.params;
+      await getAccessibleFundingRequest({
+        requestId,
+        username: request.username,
+        userRoles: request.userRoles,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        url: request.url,
+      });
+      const history = await getFundingRequestHistory({
+        requestId,
+        dynamoClient: fastify.dynamoClient,
+      });
+      return reply.status(200).send(history);
+    }),
   );
 
   // DELETE /fundingRequests/:requestId — delete/cancel a request

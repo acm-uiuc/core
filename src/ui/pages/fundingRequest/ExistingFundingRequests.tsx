@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Alert, Badge, Loader, Text } from "@mantine/core";
 import { IconAlertCircle } from "@tabler/icons-react";
-import { Organizations } from "@acm-uiuc/js-shared";
+import { useNavigate } from "react-router-dom";
 import {
   ResponsiveTable,
   Column,
@@ -10,30 +10,13 @@ import {
 import {
   FundingRequestListItem,
   FundingRequestListResponse,
-  FundingRequestStatus,
   formatCentsAsUsd,
   formatFundingRequestStatus,
 } from "@common/types/fundingRequest";
-
-export const getFundingRequestStatusColor = (status: FundingRequestStatus) => {
-  switch (status) {
-    case FundingRequestStatus.APPROVED:
-      return "green";
-    case FundingRequestStatus.PAID:
-      return "teal";
-    case FundingRequestStatus.DENIED:
-      return "red";
-    case FundingRequestStatus.NEEDS_UPDATE:
-      return "yellow";
-    case FundingRequestStatus.SUBMITTED:
-      return "blue";
-    default:
-      return "gray";
-  }
-};
-
-const orgName = (orgId: string) =>
-  Organizations[orgId as keyof typeof Organizations]?.name ?? orgId;
+import {
+  getFundingRequestStatusColor,
+  getOrgName as orgName,
+} from "./fundingRequestUtils";
 
 interface ExistingFundingRequestsProps {
   getFundingRequests: (semester: string) => Promise<FundingRequestListResponse>;
@@ -44,6 +27,7 @@ const ExistingFundingRequests: React.FC<ExistingFundingRequestsProps> = ({
   getFundingRequests,
   semester,
 }) => {
+  const navigate = useNavigate();
   const [data, setData] = useState<FundingRequestListResponse | null>(null);
   const [error, setError] = useState(false);
   const { sortBy, reversedSort, handleSort, sortData } =
@@ -154,6 +138,7 @@ const ExistingFundingRequests: React.FC<ExistingFundingRequestsProps> = ({
       data={sortedData}
       columns={columns}
       keyExtractor={(item) => item.requestId}
+      onRowClick={(item) => navigate(`/fundingRequests/${item.requestId}`)}
       onSort={handleSort}
       sortBy={sortBy}
       sortReversed={reversedSort}

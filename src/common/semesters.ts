@@ -23,3 +23,17 @@ export function getSemesters(): SemesterOption[] {
     ? [semester("sp", y), semester("fa", y), semester("sp", y + 1)]
     : [semester("fa", y), semester("sp", y + 1), semester("fa", y + 1)];
 }
+
+const SEASON_NAMES: Record<string, string> = {
+  fa: "Fall",
+  sp: "Spring",
+  su: "Summer",
+  wi: "Winter",
+};
+
+/** "fa26" -> "Fall 2026". Unknown formats are returned unchanged. */
+export function formatSemesterId(semesterId: string): string {
+  const season = SEASON_NAMES[semesterId.slice(0, 2)];
+  const year = semesterId.slice(2);
+  return season && /^\d{2}$/.test(year) ? `${season} 20${year}` : semesterId;
+}
