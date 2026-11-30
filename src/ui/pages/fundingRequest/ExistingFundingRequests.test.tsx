@@ -1,11 +1,10 @@
 import React from "react";
-import { render, screen, waitFor } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useNavigate } from "react-router-dom";
 import { MantineProvider } from "@mantine/core";
 import { vi } from "vitest";
-import ExistingFundingRequests, {
-  getFundingRequestStatusColor,
-} from "./ExistingFundingRequests";
+import ExistingFundingRequests from "./ExistingFundingRequests";
+import { getFundingRequestStatusColor } from "./fundingRequestUtils";
 import {
   FundingRequestListResponse,
   FundingRequestStatus,
@@ -121,5 +120,15 @@ describe("ExistingFundingRequests", () => {
       getFundingRequestStatusColor,
     );
     expect(new Set(colors).size).toBe(colors.length);
+  });
+
+  it("opens the request's page when a row is clicked", async () => {
+    // The shared test setup replaces useNavigate with a mock.
+    const navigate = vi.fn();
+    vi.mocked(useNavigate).mockReturnValue(navigate);
+    renderTable(vi.fn().mockResolvedValue(sampleRequests));
+
+    fireEvent.click(await screen.findByText("Workshop supplies"));
+    expect(navigate).toHaveBeenCalledWith("/fundingRequests/req-2");
   });
 });

@@ -41,3 +41,26 @@ export const formatCentsAsUsd = (cents: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     cents / 100,
   );
+
+export const fundingRequestDetail = fundingRequestListItem.extend({
+  description: z.string().optional(),
+  updatedAt: z.iso.datetime().optional(),
+});
+export type FundingRequestDetail = z.infer<typeof fundingRequestDetail>;
+
+export const fundingRequestHistoryEntry = z.object({
+  status: z.enum(FundingRequestStatus),
+  createdAt: z.iso.datetime(),
+  createdBy: z.string(),
+  notes: z.string().optional(),
+  amountCents: z.number().int().nonnegative().optional(),
+});
+export const fundingRequestHistoryResponse = z.array(
+  fundingRequestHistoryEntry,
+);
+export type FundingRequestHistoryEntry = z.infer<
+  typeof fundingRequestHistoryEntry
+>;
+export type FundingRequestHistoryResponse = z.infer<
+  typeof fundingRequestHistoryResponse
+>;

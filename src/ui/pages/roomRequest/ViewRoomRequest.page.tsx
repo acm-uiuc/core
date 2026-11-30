@@ -3,9 +3,7 @@ import {
   Container,
   Title,
   Grid,
-  Timeline,
   Text,
-  Tooltip,
   Paper,
   Select,
   Textarea,
@@ -15,13 +13,12 @@ import {
   Group,
   Modal,
   Stack,
-  ScrollArea,
   Alert,
   rem,
 } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import ReactDiffViewer, { DiffMethod } from "react-diff-viewer-continued";
-import { Dropzone, MIME_TYPES, FileWithPath } from "@mantine/dropzone";
+import { Dropzone, FileWithPath } from "@mantine/dropzone";
 import {
   IconUpload,
   IconX,
@@ -36,7 +33,6 @@ import { useApi } from "@ui/util/api";
 import NewRoomRequest from "./NewRoomRequest";
 import {
   RoomRequestGetResponse,
-  roomRequestSchema,
   RoomRequestStatus,
   RoomRequestStatusUpdatePostBody,
   roomRequestStatusUpdateRequest,
@@ -44,7 +40,6 @@ import {
   roomRequestDataSchema,
   validMimeTypes,
   maxAttachmentSizeBytes,
-  RoomRequestFormValues,
   RoomRequestEditValues,
   roomRequestGetResponse,
   isEditableRoomRequestStatus,
@@ -59,9 +54,7 @@ import {
   downloadFromS3PresignedUrl,
   uploadToS3PresignedUrl,
 } from "@ui/util/s3";
-import { NameOptionalUserCard } from "@ui/components/NameOptionalCard";
-import { DEFAULT_TIMEZONE } from "@common/constants";
-import { currentTimezone, formatWithOrdinal, fromNow } from "@common/time";
+import { RequestHistoryTimeline } from "@ui/components/RequestHistoryTimeline";
 import { formatChicagoTime } from "@ui/components/UrbanaDateTimePicker";
 
 const getCurrentStatus = (data: RoomRequestGetResponse): RoomRequestStatus => {
@@ -294,13 +287,11 @@ export const ViewRoomRequest: React.FC = () => {
       }
       setIsSubmitting(true);
 
-      // Prepare payload with optional attachment info
       const payload: RoomRequestStatusUpdatePostBody = {
         status: newStatusForm.values.status!,
         notes: newStatusForm.values.notes,
       };
 
-      // Add attachment info if file is uploaded
       if (uploadedFile) {
         payload.attachmentInfo = {
           filename: uploadedFile.name,
@@ -311,7 +302,6 @@ export const ViewRoomRequest: React.FC = () => {
 
       const response = await handleStatusChange(payload);
 
-      // Handle S3 file upload if uploadUrl is returned
       let uploadSuccess = true;
       if (uploadedFile) {
         if (response.uploadUrl) {
@@ -343,7 +333,6 @@ export const ViewRoomRequest: React.FC = () => {
         }
       }
 
-      // Show success notification if upload succeeded or no file was attached
       if (uploadSuccess) {
         notifications.show({
           title: "Status update submitted!",
@@ -351,7 +340,6 @@ export const ViewRoomRequest: React.FC = () => {
         });
       }
 
-      // Always reload data and clear form since status update succeeded
       updateData();
       setIsSubmitting(false);
       newStatusForm.reset();
@@ -591,119 +579,67 @@ export const ViewRoomRequest: React.FC = () => {
         </Grid.Col>
         <Grid.Col span={{ base: 12, sm: 3 }} ml={{ base: 0, sm: "lg" }}>
           {data && (
-            <ScrollArea
-              type="auto"
-              offsetScrollbars
-              styles={{ root: { maxWidth: "100%" } }}
-            >
-              <Timeline
-                active={data.updates.length}
-                bulletSize={22}
-                lineWidth={2}
-                style={{ minWidth: rem(260) }}
-              >
-                {data.updates.map((x, i) => {
-                  const bulletColor = getStatusColor(x.status);
-                  const nextStatus = data.updates[i + 1]?.status;
-                  const lineColor = nextStatus
-                    ? getStatusColor(nextStatus)
-                    : bulletColor;
-                  const bulletBg =
-                    bulletColor === "black"
-                      ? "var(--mantine-color-dark-6)"
-                      : `var(--mantine-color-${bulletColor}-filled)`;
-                  return (
-                    <Timeline.Item
-                      key={x.createdAt}
-                      bullet={getStatusIcon(x.status)}
-                      color={lineColor}
-                      styles={{
-                        itemBullet: {
-                          backgroundColor: bulletBg,
-                          borderColor: bulletBg,
-                          color: "var(--mantine-color-white)",
-                        },
-                      }}
-                      title={
-                        <Text size="md" fw={400}>
-                          {formatStatus(x.status)}
-                        </Text>
-                      }
-                    >
-                      {x.createdBy && (
-                        <NameOptionalUserCard email={x.createdBy} />
-                      )}
-                      {x.notes && (
-                        <Text c="dimmed" size="xs" mt={4}>
-                          {x.notes}
-                        </Text>
-                      )}
-                      {x.status === RoomRequestStatus.EDITED && x.diff && (
-                        <Button
-                          size="xs"
-                          variant="light"
-                          mt={4}
-                          onClick={() =>
-                            openDiffModal(
-                              x.diff as Record<
-                                string,
-                                { old: unknown; new: unknown }
-                              >,
-                            )
-                          }
-                        >
-                          More details
-                        </Button>
-                      )}
-                      {x.attachmentFilename && (
-                        <Button
-                          size="xs"
-                          variant="light"
-                          mt={4}
-                          leftSection={
-                            downloadingAttachment ===
-                            `${x.createdAt}#${x.status}` ? (
-                              <Loader size={12} />
-                            ) : (
-                              <IconDownload size={12} />
-                            )
-                          }
-                          onClick={() =>
-                            handleDownloadAttachment(
-                              x.createdAt,
-                              x.status,
-                              x.attachmentFilename,
-                            )
-                          }
-                          disabled={
-                            downloadingAttachment ===
-                            `${x.createdAt}#${x.status}`
-                          }
-                        >
-                          {downloadingAttachment ===
-                          `${x.createdAt}#${x.status}`
-                            ? "Downloading..."
-                            : x.attachmentFilename}
-                        </Button>
-                      )}
-                      {x.createdAt && (
-                        <Tooltip
-                          label={formatChicagoTime(
-                            Math.floor(new Date(x.createdAt).getTime() / 1000),
-                          )}
-                          position="top"
-                          withArrow
-                        >
-                          <Text c="dimmed" size="xs" mt={2}>
-                            {fromNow(x.createdAt, currentTimezone())}
-                          </Text>
-                        </Tooltip>
-                      )}
-                    </Timeline.Item>
-                  );
-                })}
-              </Timeline>
-            </ScrollArea>
+            <RequestHistoryTimeline
+              items={data.updates.map((x) => ({
+                key: `${x.createdAt}#${x.status}`,
+                label: formatStatus(x.status),
+                color: getStatusColor(x.status),
+                icon: getStatusIcon(x.status),
+                createdBy: x.createdBy,
+                createdAt: x.createdAt,
+                notes: x.notes,
+                extra: (
+                  <>
+                    {x.status === RoomRequestStatus.EDITED && x.diff && (
+                      <Button
+                        size="xs"
+                        variant="light"
+                        mt={4}
+                        onClick={() =>
+                          openDiffModal(
+                            x.diff as Record<
+                              string,
+                              { old: unknown; new: unknown }
+                            >,
+                          )
+                        }
+                      >
+                        More details
+                      </Button>
+                    )}
+                    {x.attachmentFilename && (
+                      <Button
+                        size="xs"
+                        variant="light"
+                        mt={4}
+                        leftSection={
+                          downloadingAttachment ===
+                          `${x.createdAt}#${x.status}` ? (
+                            <Loader size={12} />
+                          ) : (
+                            <IconDownload size={12} />
+                          )
+                        }
+                        onClick={() =>
+                          handleDownloadAttachment(
+                            x.createdAt,
+                            x.status,
+                            x.attachmentFilename,
+                          )
+                        }
+                        disabled={
+                          downloadingAttachment === `${x.createdAt}#${x.status}`
+                        }
+                      >
+                        {downloadingAttachment === `${x.createdAt}#${x.status}`
+                          ? "Downloading..."
+                          : x.attachmentFilename}
+                      </Button>
+                    )}
+                  </>
+                ),
+              }))}
+            />
           )}
         </Grid.Col>
       </Grid>
