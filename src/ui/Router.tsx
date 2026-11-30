@@ -24,6 +24,7 @@ import { ManageStripeLinksPage } from "./pages/stripe/ViewLinks.page";
 import { ManageRoomRequestsPage } from "./pages/roomRequest/RoomRequestLanding.page";
 import { ViewRoomRequest } from "./pages/roomRequest/ViewRoomRequest.page";
 import { ManageFundingRequestsPage } from "./pages/fundingRequest/FundingRequestLanding.page";
+import { ViewFundingRequestPage } from "./pages/fundingRequest/ViewFundingRequest.page";
 import { ViewLogsPage } from "./pages/logs/ViewLogs.page";
 import { TermsOfService } from "./pages/tos/TermsOfService.page";
 import { ManageApiKeysPage } from "./pages/apiKeys/ManageKeys.page";
@@ -239,6 +240,10 @@ const authenticatedRouter = createBrowserRouter([
       {
         path: "/fundingRequests",
         element: <ManageFundingRequestsPage />,
+      },
+      {
+        path: "/fundingRequests/:requestId",
+        element: <ViewFundingRequestPage />,
       },
       {
         path: "/logs",
