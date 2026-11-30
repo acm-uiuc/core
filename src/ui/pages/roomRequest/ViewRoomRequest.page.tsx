@@ -18,7 +18,7 @@ import {
 } from "@mantine/core";
 import { useDisclosure } from "@mantine/hooks";
 import ReactDiffViewer, { DiffMethod } from "react-diff-viewer-continued";
-import { Dropzone, MIME_TYPES, FileWithPath } from "@mantine/dropzone";
+import { Dropzone, FileWithPath } from "@mantine/dropzone";
 import {
   IconUpload,
   IconX,
@@ -33,7 +33,6 @@ import { useApi } from "@ui/util/api";
 import NewRoomRequest from "./NewRoomRequest";
 import {
   RoomRequestGetResponse,
-  roomRequestSchema,
   RoomRequestStatus,
   RoomRequestStatusUpdatePostBody,
   roomRequestStatusUpdateRequest,
@@ -41,7 +40,6 @@ import {
   roomRequestDataSchema,
   validMimeTypes,
   maxAttachmentSizeBytes,
-  RoomRequestFormValues,
   RoomRequestEditValues,
   roomRequestGetResponse,
   isEditableRoomRequestStatus,
@@ -57,8 +55,6 @@ import {
   uploadToS3PresignedUrl,
 } from "@ui/util/s3";
 import { RequestHistoryTimeline } from "@ui/components/RequestHistoryTimeline";
-import { DEFAULT_TIMEZONE } from "@common/constants";
-import { formatWithOrdinal } from "@common/time";
 import { formatChicagoTime } from "@ui/components/UrbanaDateTimePicker";
 
 const getCurrentStatus = (data: RoomRequestGetResponse): RoomRequestStatus => {
@@ -291,13 +287,11 @@ export const ViewRoomRequest: React.FC = () => {
       }
       setIsSubmitting(true);
 
-      // Prepare payload with optional attachment info
       const payload: RoomRequestStatusUpdatePostBody = {
         status: newStatusForm.values.status!,
         notes: newStatusForm.values.notes,
       };
 
-      // Add attachment info if file is uploaded
       if (uploadedFile) {
         payload.attachmentInfo = {
           filename: uploadedFile.name,
@@ -308,7 +302,6 @@ export const ViewRoomRequest: React.FC = () => {
 
       const response = await handleStatusChange(payload);
 
-      // Handle S3 file upload if uploadUrl is returned
       let uploadSuccess = true;
       if (uploadedFile) {
         if (response.uploadUrl) {
@@ -340,7 +333,6 @@ export const ViewRoomRequest: React.FC = () => {
         }
       }
 
-      // Show success notification if upload succeeded or no file was attached
       if (uploadSuccess) {
         notifications.show({
           title: "Status update submitted!",
@@ -348,7 +340,6 @@ export const ViewRoomRequest: React.FC = () => {
         });
       }
 
-      // Always reload data and clear form since status update succeeded
       updateData();
       setIsSubmitting(false);
       newStatusForm.reset();

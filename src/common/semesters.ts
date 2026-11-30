@@ -31,7 +31,6 @@ const SEASON_NAMES: Record<string, string> = {
   wi: "Winter",
 };
 
-/** "fa26" -> "Fall 2026". Unknown formats are returned unchanged. */
 export function formatSemesterId(semesterId: string): string {
   const season = SEASON_NAMES[semesterId.slice(0, 2)];
   const year = semesterId.slice(2);

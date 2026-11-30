@@ -36,7 +36,6 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     rateLimitIdentifier: "fundingRequests",
   });
 
-  // POST /fundingRequests — create a new funding request
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
     "",
     {
@@ -94,9 +93,6 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // GET /fundingRequests/:requestId — view one funding request.
-  // Same access rule as the list: view-all users see any request, org leads
-  // only see their own orgs' requests. Anything else is a 404.
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
     "/:requestId",
     {
@@ -166,8 +162,6 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     },
   );
 
-  // GET /fundingRequests/:requestId/history — every status change, oldest first.
-  // Uses the same access check as GET /:requestId.
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
     "/:requestId/history",
     {

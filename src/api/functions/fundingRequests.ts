@@ -147,12 +147,6 @@ const toDetail = ({
     updatedAt: rest.updatedAt,
   }) as FundingRequestDetail;
 
-/**
- * Looks up a funding request by ID (via the RequestIdIndex, so no semester is
- * needed) and returns it only if the user is allowed to see it. A request the
- * user can't see is treated exactly like one that doesn't exist, so people
- * can't probe for other orgs' request IDs.
- */
 export async function getAccessibleFundingRequest({
   requestId,
   username,
@@ -197,7 +191,6 @@ export async function getAccessibleFundingRequest({
   return toDetail(item);
 }
 
-/** Every history entry for a request, oldest first. */
 export async function getFundingRequestHistory({
   requestId,
   dynamoClient,
@@ -212,7 +205,6 @@ export async function getFundingRequestHistory({
     ScanIndexForward: true,
   });
   return items.map((item) => {
-    // Sort key is "createdAt#status"; the timestamp itself never contains "#".
     const [createdAt] = String(item["createdAt#status"]).split("#");
     return {
       status: item.status,

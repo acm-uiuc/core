@@ -42,14 +42,12 @@ export const formatCentsAsUsd = (cents: number) =>
     cents / 100,
   );
 
-// GET /fundingRequests/:requestId
 export const fundingRequestDetail = fundingRequestListItem.extend({
   description: z.string().optional(),
   updatedAt: z.iso.datetime().optional(),
 });
 export type FundingRequestDetail = z.infer<typeof fundingRequestDetail>;
 
-// GET /fundingRequests/:requestId/history (oldest first)
 export const fundingRequestHistoryEntry = z.object({
   status: z.enum(FundingRequestStatus),
   createdAt: z.iso.datetime(),

@@ -5,18 +5,13 @@ import { formatChicagoTime } from "@ui/components/UrbanaDateTimePicker";
 import { currentTimezone, fromNow } from "@common/time";
 
 export interface RequestHistoryItem {
-  /** Unique key for React, e.g. `${createdAt}#${status}`. */
   key: string;
-  /** Status text shown as the entry's title, e.g. "Approved". */
   label: string;
-  /** Mantine color name for the bullet and line, or "black". */
   color: string;
   icon: React.ReactNode;
   createdBy?: string;
-  /** ISO timestamp. */
   createdAt?: string;
   notes?: string;
-  /** Module-specific content (buttons, amounts, ...) shown under the notes. */
   extra?: React.ReactNode;
 }
 
@@ -24,11 +19,6 @@ interface RequestHistoryTimelineProps {
   items: RequestHistoryItem[];
 }
 
-/**
- * Status history for request-style modules (room requests, funding requests).
- * Each entry's line takes the color of the next entry, so the timeline reads
- * like a progress bar.
- */
 export const RequestHistoryTimeline: React.FC<RequestHistoryTimelineProps> = ({
   items,
 }) => (
