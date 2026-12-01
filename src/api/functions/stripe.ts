@@ -1,5 +1,5 @@
 import { ValidLoggers } from "api/types.js";
-import { isProd, isConditionalCheckFailed } from "api/utils.js";
+import { isProd, isConditionFailure } from "api/utils.js";
 import { InternalServerError, ValidationError } from "common/errors/index.js";
 import { MaxLengthString } from "common/types/generic.js";
 import { capitalizeFirstLetter } from "common/types/roomRequest.js";
@@ -29,14 +29,14 @@ const STRIPE_ACCOUNT_IDENTITY_CACHE_MS = 24 * 60 * 60 * 1000;
 
 /**
  * A Stripe remote call must finish before the shared remote deadline. When no
- * deadline is supplied, keep the existing unbounded default (used by ordinary
- * link creation and legacy callers).
+ * deadline is supplied, keep the client's defaults, including its automatic
+ * network retries (used by ordinary link creation and legacy callers).
  */
 export const stripeRequestOptions = (
   deadline?: number,
 ): Stripe.RequestOptions => {
   if (deadline === undefined) {
-    return { maxNetworkRetries: 0 };
+    return {};
   }
   const timeout = deadline - Date.now();
   if (timeout <= 0) {
@@ -140,6 +140,7 @@ export const createStripeLink = async ({
   priceId: string;
   productId: string;
   url: string;
+  livemode: boolean;
 }> => {
   const stripe = stripeClient || new Stripe(stripeApiKey);
   const description = `Created for ${contactName} (${contactEmail}) by ${createdBy}.`;
@@ -150,41 +151,52 @@ export const createStripeLink = async ({
     },
     stripeRequestOptions(deadline),
   );
-  const price = await stripe.prices.create(
-    {
-      currency: "usd",
-      unit_amount: invoiceAmountUsd,
-      product: product.id,
-    },
-    stripeRequestOptions(deadline),
-  );
-  const paymentLink = await stripe.paymentLinks.create(
-    {
-      line_items: [
-        {
-          price: price.id,
-          quantity: 1,
-        },
-      ],
-      payment_method_types: (delayedSettlementAllowed
-        ? allPaymentMethods
-        : instantSettlementMethods
-      ).filter(
-        (x) => x !== "crypto",
-      ) as Stripe.PaymentLinkCreateParams["payment_method_types"],
-      // Payment links don't support crypto
-
-      payment_intent_data: {
-        statement_descriptor_suffix: statementDescriptorSuffix,
+  let price: Stripe.Price;
+  let paymentLink: Stripe.PaymentLink;
+  try {
+    price = await stripe.prices.create(
+      {
+        currency: "usd",
+        unit_amount: invoiceAmountUsd,
+        product: product.id,
       },
-    },
-    stripeRequestOptions(deadline),
-  );
+      stripeRequestOptions(deadline),
+    );
+    paymentLink = await stripe.paymentLinks.create(
+      {
+        line_items: [
+          {
+            price: price.id,
+            quantity: 1,
+          },
+        ],
+        payment_method_types: (delayedSettlementAllowed
+          ? allPaymentMethods
+          : instantSettlementMethods
+        ).filter(
+          (x) => x !== "crypto",
+        ) as Stripe.PaymentLinkCreateParams["payment_method_types"],
+        // Payment links don't support crypto
+
+        payment_intent_data: {
+          statement_descriptor_suffix: statementDescriptorSuffix,
+        },
+      },
+      stripeRequestOptions(deadline),
+    );
+  } catch (error) {
+    // Don't leave an orphaned active product behind.
+    await stripe.products
+      .update(product.id, { active: false })
+      .catch(() => undefined);
+    throw error;
+  }
   return {
     url: paymentLink.url,
     linkId: paymentLink.id,
     productId: product.id,
     priceId: price.id,
+    livemode: paymentLink.livemode,
   };
 };
 
@@ -361,13 +373,18 @@ export const getPaymentMethodForPaymentIntent = async ({
       paymentIntentId,
       stripeApiKey,
       stripeClient: stripe,
+      expand: ["payment_method"],
+      requestOptions,
     }));
   if (!data) {
     throw new InternalServerError({
       internalLog: `Could not find payment intent data for payment intent ID "${paymentIntentId}".`,
     });
   }
-  const paymentMethodId = data.payment_method?.toString();
+  if (typeof data.payment_method === "object" && data.payment_method !== null) {
+    return data.payment_method;
+  }
+  const paymentMethodId = data.payment_method;
   if (!paymentMethodId) {
     throw new InternalServerError({
       internalLog: `Could not find payment method ID for payment intent ID "${paymentIntentId}".`,
@@ -446,14 +463,40 @@ export const getPaymentMethodDescriptionString = ({
       if (!cardData) {
         return null;
       }
-      return `${friendlyName} (${cardBrandMap[cardData.display_brand || "unknown"]} ending in ${cardData.last4})`;
+      return `${friendlyName} (${cardBrandMap[cardData.display_brand || "unknown"] ?? "Unknown Brand"} ending in ${cardData.last4})`;
     case "card_present":
       const cardPresentData = paymentMethod[paymentMethodType];
       if (!cardPresentData) {
         return null;
       }
-      return `${friendlyName} (${cardBrandMap[cardPresentData.brand || "unknown"]} ending in ${cardPresentData.last4})`;
+      return `${friendlyName} (${cardBrandMap[cardPresentData.brand || "unknown"] ?? "Unknown Brand"} ending in ${cardPresentData.last4})`;
+    case "link":
+      return friendlyName;
   }
+};
+
+/**
+ * Validate that a payment method is a supported type and describe it for
+ * owner emails and subscriber callbacks.
+ */
+export const describeSupportedPaymentMethod = (
+  paymentMethod: Stripe.PaymentMethod,
+): string | null => {
+  const paymentMethodType = paymentMethod.type as SupportedStripePaymentMethod;
+  if (!supportedStripePaymentMethods.includes(paymentMethodType)) {
+    throw new InternalServerError({
+      internalLog: `Unknown payment method type ${paymentMethod.type}!`,
+    });
+  }
+  if (!paymentMethod[paymentMethodType]) {
+    throw new InternalServerError({
+      internalLog: `No payment method data for ${paymentMethod.type}!`,
+    });
+  }
+  return (
+    getPaymentMethodDescriptionString({ paymentMethod, paymentMethodType }) ??
+    null
+  );
 };
 
 export const getStripeNetProceeds = (
@@ -864,8 +907,8 @@ export const enqueueSubscriberCallback = async ({
 /**
  * Disable the presentation link and product after a full payment. The
  * conditional write is idempotent: when it fails, a strong read must prove the
- * row is already inactive (retained for presentation) before the failure is
- * treated as complete; any other failure retries.
+ * row is already inactive or no longer exists before the failure is treated as
+ * complete; any other failure retries.
  */
 export const deactivatePaidStripeLink = async ({
   dynamoClient,
@@ -918,33 +961,34 @@ export const deactivatePaidStripeLink = async ({
       },
     ],
   });
-  if (entry.productId) {
-    requestLog.debug(`Deactivating Stripe product ${entry.productId}`);
-    await stripeClient.products.update(
-      entry.productId,
+  const stripeDeactivations: Promise<unknown>[] = [
+    stripeClient.paymentLinks.update(
+      entry.linkId,
       { active: false },
       stripeRequestOptions(deadline),
+    ),
+  ];
+  if (entry.productId) {
+    requestLog.debug(`Deactivating Stripe product ${entry.productId}`);
+    stripeDeactivations.push(
+      stripeClient.products.update(
+        entry.productId,
+        { active: false },
+        stripeRequestOptions(deadline),
+      ),
     );
   }
   requestLog.debug(`Deactivating Stripe link ${entry.linkId}`);
-  await stripeClient.paymentLinks.update(
-    entry.linkId,
-    { active: false },
-    stripeRequestOptions(deadline),
-  );
+  await Promise.all(stripeDeactivations);
   try {
     await dynamoClient.send(dynamoCommand, awsOptions(deadline));
   } catch (error) {
-    const conditional =
-      isConditionalCheckFailed(error) ||
-      (error instanceof Error &&
-        error.name === "TransactionCanceledException" &&
-        error.message.includes("ConditionalCheckFailed"));
-    if (!conditional) {
+    if (!isConditionFailure(error)) {
       throw error;
     }
-    // Prove the presentation row is already inactive before treating this as
-    // complete; a missing or still-active row means we must retry.
+    // Prove the presentation row is already inactive (or gone, e.g. removed by
+    // TTL after the owner deleted the link) before treating this as complete;
+    // a still-active row means we must retry.
     const row = await dynamoClient.send(
       new GetItemCommand({
         TableName: genericConfig.StripeLinksDynamoTableName,
@@ -957,7 +1001,7 @@ export const deactivatePaidStripeLink = async ({
       awsOptions(deadline),
     );
     const item = row.Item ? unmarshall(row.Item) : null;
-    if (item && item.active === false) {
+    if (!item || item.active === false) {
       return;
     }
     throw error;

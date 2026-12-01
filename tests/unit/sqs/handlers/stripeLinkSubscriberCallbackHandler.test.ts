@@ -69,12 +69,13 @@ describe("Stripe subscriber callback routing", () => {
     async (kind) => {
       if (kind === "immutable") {
         ddbMock.on(GetItemCommand).resolves({ Item: marshall(route) });
-        // An expired or conflicting presentation row cannot change this recipient.
+        // A conflicting targeted presentation row cannot change this recipient.
         ddbMock.on(QueryCommand).resolves({
           Items: [
             marshall({
               callbackUrl: "https://wrong.example.com",
               signingSecret: "wrong",
+              rampFund: { id: route.target.fundId, displayName: "Test Fund" },
             }),
           ],
         });
@@ -119,6 +120,29 @@ describe("Stripe subscriber callback routing", () => {
       expect(signature).toBe(`t=${timestamp},v1=${digest}`);
     },
   );
+
+  test("an expired targeted presentation row falls back to the immutable route", async () => {
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+    ddbMock.on(GetItemCommand).resolves({ Item: marshall(route) });
+    await stripeLinkSubscriberCallbackHandler(payload, metadata, logger);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0]![0]).toBe(route.callbackUrl);
+  });
+
+  test("ordinary links never read the primary-region route", async () => {
+    ddbMock.on(GetItemCommand).rejects(new Error("us-east-2 unavailable"));
+    ddbMock.on(QueryCommand).resolves({
+      Items: [
+        marshall({
+          callbackUrl: route.callbackUrl,
+          signingSecret: route.signingSecret,
+        }),
+      ],
+    });
+    await stripeLinkSubscriberCallbackHandler(payload, metadata, logger);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(ddbMock.commandCalls(GetItemCommand)).toHaveLength(0);
+  });
 
   test("missing legacy routing retries instead of acknowledging a lost payment event", async () => {
     ddbMock.on(GetItemCommand).resolves({});

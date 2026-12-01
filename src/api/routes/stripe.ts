@@ -1,5 +1,4 @@
 import {
-  DynamoDBClient,
   GetItemCommand,
   QueryCommand,
   ScanCommand,
@@ -14,12 +13,11 @@ import {
   createStripeLink,
   deactivateStripeLink,
   deactivateStripeProduct,
-  getPaymentMethodDescriptionString,
+  describeSupportedPaymentMethod,
   getPaymentMethodForPaymentIntent,
   getStripeAccountIdentity,
   StripeLinkCreateParams,
-  SupportedStripePaymentMethod,
-  supportedStripePaymentMethods,
+  stripeRequestOptions,
   deactivatePaidStripeLink,
   enqueueSubscriberCallback,
   notifyLinkOwner,
@@ -32,11 +30,18 @@ import {
 import {
   enqueueStripeLinkSettlement,
   getStripeLinkRoute,
+  PresentationLinkEntry,
+  primaryDynamoClient,
   recordStripeLinkPayment,
+  resolveStripeLinkForEvent,
+  routeReadClient,
 } from "api/functions/ramp/records.js";
-import { processStripeLinkSettlement } from "api/functions/ramp/settlement.js";
 import { getSecretValue } from "api/plugins/auth.js";
-import { genericConfig, notificationRecipients } from "common/config.js";
+import {
+  genericConfig,
+  notificationRecipients,
+  SecretConfig,
+} from "common/config.js";
 import {
   BaseError,
   DatabaseDeleteError,
@@ -73,16 +78,9 @@ import {
   STRIPE_LINK_RETENTION_DAYS_QA,
 } from "common/constants.js";
 import { assertAuthenticated } from "api/authenticated.js";
-import { isConditionalCheckFailed } from "api/utils.js";
+import { isConditionFailure } from "api/utils.js";
 import { maxLength } from "common/types/generic.js";
 import { randomBytes } from "crypto";
-
-// Targeted link/audit/route creation and settlement must share the primary
-// region (DynamoDB transactions cannot span regions) and avoid blind retries.
-const settlementDynamoClient = new DynamoDBClient({
-  region: "us-east-2",
-  maxAttempts: 1,
-});
 
 const formatCurrency = (amount: number, currency: string): string =>
   new Intl.NumberFormat("en-US", {
@@ -99,52 +97,6 @@ const remoteDeadlineFor = (request: FastifyRequest): number => {
   return Math.min(
     now + 12_000,
     remaining === undefined ? now + 12_000 : now + remaining - 5_000,
-  );
-};
-
-const stripeRequestOptions = (deadline: number): Stripe.RequestOptions => {
-  const timeout = deadline - Date.now();
-  if (timeout <= 0) {
-    throw new Error("Stripe remote deadline exhausted.");
-  }
-  return { timeout, maxNetworkRetries: 0 };
-};
-
-const resolvePaymentMethodString = async ({
-  stripeClient,
-  stripeApiKey,
-  paymentIntentId,
-  deadline,
-}: {
-  stripeClient: Stripe;
-  stripeApiKey: string;
-  paymentIntentId: string;
-  deadline: number;
-}): Promise<string | null> => {
-  const paymentMethodData = await getPaymentMethodForPaymentIntent({
-    paymentIntentId,
-    stripeApiKey,
-    stripeClient,
-    requestOptions: stripeRequestOptions(deadline),
-  });
-  const paymentMethodType =
-    paymentMethodData.type as SupportedStripePaymentMethod;
-  if (!supportedStripePaymentMethods.includes(paymentMethodType)) {
-    throw new InternalServerError({
-      internalLog: `Unknown payment method type ${paymentMethodData.type}!`,
-    });
-  }
-  const paymentMethodDescriptionData = paymentMethodData[paymentMethodType];
-  if (!paymentMethodDescriptionData) {
-    throw new InternalServerError({
-      internalLog: `No payment method data for ${paymentMethodData.type}!`,
-    });
-  }
-  return (
-    getPaymentMethodDescriptionString({
-      paymentMethod: paymentMethodData,
-      paymentMethodType,
-    }) ?? null
   );
 };
 
@@ -330,6 +282,8 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
 
       let rampTarget: RampTarget | undefined;
       let rampFund: { id: string; displayName: string } | undefined;
+      let stripeClient: Stripe | undefined;
+      let stripeAccountId: string | undefined;
 
       if (request.body.rampFundId) {
         if (!request.tokenPayload) {
@@ -353,48 +307,41 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
             message: "No Ramp account is linked for this user.",
           });
         }
-        const funds = await listEligibleRampFunds({ context, identity });
-        const selected = funds.find(
-          (fund) => fund.id === request.body.rampFundId,
-        );
-        if (!selected) {
+        const fundId = request.body.rampFundId;
+        stripeClient = new Stripe(secretApiConfig.stripe_secret_key as string, {
+          maxNetworkRetries: 0,
+        });
+        // validateRampTarget applies the same eligibility and access rules as
+        // the /rampFunds listing, for just this fund. Run Stripe account lookup
+        // concurrently to avoid an extra serial round trip.
+        const [validation, accountId] = await Promise.all([
+          validateRampTarget({
+            context,
+            target: { ...identity, fundId },
+            resolvedIdentity: identity,
+          }),
+          getStripeAccountIdentity({
+            stripeClient,
+            stripeApiKey: secretApiConfig.stripe_secret_key as string,
+            dynamoClient: fastify.dynamoClient,
+            deadline: remoteDeadline,
+          }),
+        ]);
+        if (validation.status !== "eligible") {
+          // One message for every failure so fund IDs can't be probed.
           throw new ValidationError({
             message: "The selected Ramp fund is no longer available.",
           });
         }
-        const pinnedTarget: RampTarget = {
-          namespace: identity.namespace,
-          businessId: identity.businessId,
-          fundId: selected.id,
-          fundName: selected.displayName,
-          rampUserId: identity.rampUserId,
-          creatorTenantId: identity.creatorTenantId,
-          creatorObjectId: identity.creatorObjectId,
+        stripeAccountId = accountId;
+        rampTarget = {
+          ...identity,
+          fundId,
+          fundName: validation.displayName,
         };
-        const validation = await validateRampTarget({
-          context,
-          target: pinnedTarget,
-        });
-        if (validation.status === "access_revoked") {
-          throw new UnauthorizedError({
-            message: "You no longer have permission to manage this Ramp fund.",
-          });
-        }
-        if (validation.status !== "eligible") {
-          throw new ValidationError({
-            message:
-              "The selected Ramp fund is no longer an eligible destination.",
-          });
-        }
-        rampTarget = { ...pinnedTarget, fundName: validation.displayName };
-        rampFund = { id: selected.id, displayName: validation.displayName };
+        rampFund = { id: fundId, displayName: validation.displayName };
       }
 
-      const stripeClient = rampTarget
-        ? new Stripe(secretApiConfig.stripe_secret_key as string, {
-            maxNetworkRetries: 0,
-          })
-        : undefined;
       const payload: StripeLinkCreateParams = {
         ...request.body,
         createdBy: request.username,
@@ -403,33 +350,31 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
         delayedSettlementAllowed: true,
         ...(stripeClient ? { stripeClient, deadline: remoteDeadline } : {}),
       };
-      const { url, linkId, priceId, productId } =
+      const { url, linkId, priceId, productId, livemode } =
         await createStripeLink(payload);
-
-      let livemode = fastify.runEnvironment === "prod";
-      let stripeAccountId: string | undefined;
-      if (rampTarget) {
-        const retrievedLink = await stripeClient!.paymentLinks.retrieve(
-          linkId,
-          undefined,
-          stripeRequestOptions(remoteDeadline),
-        );
-        livemode = retrievedLink.livemode;
-        if (livemode !== (fastify.runEnvironment === "prod")) {
-          await deactivateStripeLink({
-            stripeApiKey: secretApiConfig.stripe_secret_key as string,
-            linkId,
-          });
-          throw new ResourceConflictError({
-            message:
-              "Stripe payment link mode does not match this environment.",
-          });
+      // Deactivate the Stripe link and product if anything after creation
+      // fails, so no payable link exists without a database record.
+      const discardStripeLink = async () => {
+        const stripeApiKey = secretApiConfig.stripe_secret_key as string;
+        const results = await Promise.allSettled([
+          deactivateStripeLink({ stripeApiKey, linkId }),
+          deactivateStripeProduct({ stripeApiKey, productId }),
+        ]);
+        for (const result of results) {
+          if (result.status === "rejected") {
+            request.log.error(
+              { err: result.reason, linkId, productId },
+              "Could not deactivate Stripe link or product after a failed create.",
+            );
+          }
         }
-        stripeAccountId = await getStripeAccountIdentity({
-          stripeClient: stripeClient!,
-          stripeApiKey: secretApiConfig.stripe_secret_key as string,
-          dynamoClient: fastify.dynamoClient,
-          deadline: remoteDeadline,
+        request.log.info(`Deactivated Stripe link ${linkId}.`);
+      };
+
+      if (rampTarget && livemode !== (fastify.runEnvironment === "prod")) {
+        await discardStripeLink();
+        throw new ResourceConflictError({
+          message: "Stripe payment link mode does not match this environment.",
         });
       }
 
@@ -508,21 +453,18 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
         TransactItems: transactItems,
       });
       const dynamoClientForWrite = rampTarget
-        ? settlementDynamoClient
+        ? primaryDynamoClient
         : fastify.dynamoClient;
       try {
         await dynamoClientForWrite.send(dynamoCommand);
       } catch (e) {
-        if (
-          rampTarget &&
-          !isConditionalCheckFailed(e) &&
-          !(e instanceof Error && e.name === "TransactionCanceledException")
-        ) {
+        if (rampTarget && !isConditionFailure(e)) {
           // Ambiguous transaction response: strong-read the immutable route
-          // instead of blindly rolling back or overwriting.
+          // with retries instead of blindly rolling back or overwriting.
           const committed = await getStripeLinkRoute({
-            dynamoClient: settlementDynamoClient,
+            dynamoClient: routeReadClient,
             linkId,
+            deadline: remoteDeadline,
           });
           if (committed) {
             reply.status(201).send({
@@ -533,13 +475,10 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
             return;
           }
         }
-        await deactivateStripeLink({
-          stripeApiKey: secretApiConfig.stripe_secret_key as string,
-          linkId,
-        });
-        fastify.log.info(
-          `Deactivated Stripe link ${linkId} due to error in writing to database.`,
+        request.log.warn(
+          `Could not write Stripe link ${linkId} to the database; deactivating it.`,
         );
+        await discardStripeLink();
         if (e instanceof BaseError) {
           throw e;
         }
@@ -901,33 +840,49 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
       if (!request.rawBody) {
         throw new ValidationError({ message: "Could not get raw body." });
       }
-      await fastify.refreshSecretConfig();
-      const secretApiConfig = fastify.secretConfig;
-      try {
-        const sig = request.headers["stripe-signature"];
-        if (!sig || typeof sig !== "string") {
-          throw new Error("Missing or invalid Stripe signature");
-        }
-        if (!secretApiConfig) {
-          throw new InternalServerError({
-            message: "Could not connect to Stripe.",
-          });
-        }
-        event = stripe.webhooks.constructEvent(
-          request.rawBody,
-          sig,
-          (fastify.runEnvironment === "dev" && !request.awsLambda
-            ? process.env.STRIPE_LINKS_ENDPOINT_SECRET
-            : undefined) ||
-            (secretApiConfig.stripe_links_endpoint_secret as string),
-        );
-      } catch (err: unknown) {
-        if (err instanceof BaseError) {
-          throw err;
-        }
+      let secretApiConfig = fastify.secretConfig as SecretConfig;
+      const sig = request.headers["stripe-signature"];
+      if (!sig || typeof sig !== "string") {
         throw new ValidationError({
           message: "Stripe webhook could not be validated.",
         });
+      }
+      const localDevSecret =
+        fastify.runEnvironment === "dev" && !request.awsLambda
+          ? process.env.STRIPE_LINKS_ENDPOINT_SECRET
+          : undefined;
+      try {
+        event = stripe.webhooks.constructEvent(
+          request.rawBody,
+          sig,
+          localDevSecret ||
+            (secretApiConfig.stripe_links_endpoint_secret as string),
+        );
+      } catch {
+        // Only refresh from Secrets Manager on signature failure so a rotated
+        // webhook secret takes effect without a Secrets Manager RTT per event.
+        try {
+          secretApiConfig = {
+            ...fastify.secretConfig,
+            ...((await getSecretValue(
+              fastify.secretsManagerClient,
+              genericConfig.ConfigSecretName,
+            )) || {}),
+          } as SecretConfig;
+          event = stripe.webhooks.constructEvent(
+            request.rawBody,
+            sig,
+            localDevSecret ||
+              (secretApiConfig.stripe_links_endpoint_secret as string),
+          );
+        } catch (err: unknown) {
+          if (err instanceof BaseError) {
+            throw err;
+          }
+          throw new ValidationError({
+            message: "Stripe webhook could not be validated.",
+          });
+        }
       }
       switch (event.type) {
         case "checkout.session.async_payment_failed":
@@ -962,11 +917,23 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
           const sqsClient = getSqsClient();
           const environmentConfig = fastify.environmentConfig;
 
-          const route = await getStripeLinkRoute({
-            dynamoClient: settlementDynamoClient,
-            linkId: paymentLinkId,
-            deadline: remoteDeadline,
-          });
+          const { route, presentation, ambiguousPresentationCount } =
+            await resolveStripeLinkForEvent({
+              regionalDynamoClient: fastify.dynamoClient,
+              linkId: paymentLinkId,
+              deadline: remoteDeadline,
+            });
+          if (ambiguousPresentationCount > 1) {
+            // Retrying can't resolve this, so acknowledge and log for
+            // investigation instead of having Stripe retry for days.
+            request.log.error(
+              { linkId: paymentLinkId, itemCount: ambiguousPresentationCount },
+              "Multiple Stripe links found for webhook; not handling.",
+            );
+            return reply
+              .code(200)
+              .send({ handled: false, requestId: request.id });
+          }
 
           if (route && isPaid) {
             if (!paymentIntentId) {
@@ -994,7 +961,7 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
               });
             }
             const key = await recordStripeLinkPayment({
-              dynamoClient: settlementDynamoClient,
+              dynamoClient: primaryDynamoClient,
               stripeClient,
               secretConfig: secretApiConfig,
               session,
@@ -1003,6 +970,7 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
               stripeAccountId,
               livemode: event.livemode,
               deadline: remoteDeadline,
+              route,
             });
             if (!key) {
               throw new InternalServerError({
@@ -1010,30 +978,13 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
                   "Targeted settlement routing disappeared during payment recording.",
               });
             }
-            const metadata = { initiator: eventId, reqId: request.id };
+            // The queue worker does the settlement, so only one worker runs it.
             await enqueueStripeLinkSettlement({
               sqsClient,
               environmentConfig,
               key,
-              metadata,
+              metadata: { initiator: eventId, reqId: request.id },
               deadline: remoteDeadline,
-            });
-            await processStripeLinkSettlement({
-              dynamoClient: settlementDynamoClient,
-              sqsClient,
-              stripeClient,
-              secretConfig: secretApiConfig,
-              environmentConfig,
-              runEnvironment: fastify.runEnvironment,
-              key,
-              metadata,
-              logger: request.log,
-              remainingTimeInMillis: request.awsLambda
-                ? request.awsLambda.context.getRemainingTimeInMillis.bind(
-                    request.awsLambda.context,
-                  )
-                : undefined,
-              remoteDeadline,
             });
             return reply.status(200).send({
               handled: true,
@@ -1041,35 +992,19 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
             });
           }
 
-          let entry: {
-            userId: string;
-            invoiceId: string;
-            amount?: number;
-            priceId?: string;
-            productId?: string;
-            callbackUrl?: string;
-            signingSecret?: string;
-          };
-          if (route) {
-            entry = route;
-          } else {
-            const response = await fastify.dynamoClient.send(
-              new QueryCommand({
-                TableName: genericConfig.StripeLinksDynamoTableName,
-                IndexName: "LinkIdIndex",
-                KeyConditionExpression: "linkId = :linkId",
-                ExpressionAttributeValues: {
-                  ":linkId": { S: paymentLinkId },
-                },
-              }),
+          const entry: PresentationLinkEntry | undefined =
+            route ?? presentation;
+          if (!entry) {
+            // Not one of our links (e.g. created in the Stripe dashboard), or
+            // its record has expired. Retrying won't change that.
+            request.log.warn(
+              { linkId: paymentLinkId },
+              "No Stripe link record found for webhook; not handling.",
             );
-            if (!response || !response.Items || response.Items.length !== 1) {
-              return reply.status(isPaid ? 503 : 200).send({
-                handled: false,
-                requestId: request.id,
-              });
-            }
-            entry = unmarshall(response.Items[0]) as typeof entry;
+            return reply.status(200).send({
+              handled: false,
+              requestId: request.id,
+            });
           }
           if (!entry.userId || !entry.invoiceId) {
             return reply.status(200).send({
@@ -1138,12 +1073,14 @@ Please ask the payee to try again, perhaps with a different payment method, or c
           const stripeClient = new Stripe(stripeApiKey, {
             maxNetworkRetries: 0,
           });
-          const paymentMethodString = await resolvePaymentMethodString({
-            stripeClient,
-            stripeApiKey,
-            paymentIntentId,
-            deadline: remoteDeadline,
-          });
+          const paymentMethodString = describeSupportedPaymentMethod(
+            await getPaymentMethodForPaymentIntent({
+              paymentIntentId,
+              stripeApiKey,
+              stripeClient,
+              requestOptions: stripeRequestOptions(remoteDeadline),
+            }),
+          );
 
           if (isPaid) {
             request.log.info(

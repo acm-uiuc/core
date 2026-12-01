@@ -232,7 +232,7 @@ describe("Test Stripe webhooks", async () => {
       }),
     );
   });
-  test("Stripe Payment Link returns 503 for an unresolved paid link", async () => {
+  test("Stripe Payment Link acknowledges a paid link with no record", async () => {
     sqsMock.on(SendMessageCommand).rejects();
     ddbMock
       .on(QueryCommand, {
@@ -272,7 +272,13 @@ describe("Test Stripe webhooks", async () => {
         }),
       )
       .send(payload);
-    expect(response.statusCode).toBe(503);
+    // Retrying can't make an unknown link resolvable, so don't ask Stripe to.
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toEqual(
+      expect.objectContaining({
+        handled: false,
+      }),
+    );
   });
   afterAll(async () => {
     await app.close();

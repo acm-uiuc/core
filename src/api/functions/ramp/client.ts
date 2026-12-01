@@ -1,4 +1,5 @@
-import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { DeleteItemCommand, DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import { marshall } from "@aws-sdk/util-dynamodb";
 import { ConfigType, genericConfig, SecretConfig } from "common/config.js";
 import {
   ResourceConflictError,
@@ -20,7 +21,14 @@ import { getAllUserEmails } from "common/utils.js";
 import { AadToken } from "api/plugins/auth.js";
 import * as z from "zod/v4";
 import { getItemFromCache, insertItemIntoCache } from "../cache.js";
-import { createHash } from "crypto";
+import { awsOptions } from "../stripe.js";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  hkdfSync,
+  randomBytes,
+} from "crypto";
 
 const TOKEN_SCOPE = "business:read users:read funds:read funds:write";
 const TOKEN_CACHE_SKEW_SECONDS = 30;
@@ -40,6 +48,11 @@ export type RampProviderContext = {
   deadline: number;
 };
 
+export type RampSession = {
+  token: string;
+  businessId: string;
+};
+
 // `creatorTenantId`/`creatorObjectId` are provenance, never a grant.
 export type RampIdentity = {
   namespace: "sandbox" | "production";
@@ -57,6 +70,13 @@ export type RampFundLimitResult = {
   status: "confirmed" | "fund_missing" | "rejected" | "unconfirmed";
   evidence?: string;
 };
+
+// Per-invocation memoization (no cross-invocation permission cache).
+const contextSessions = new WeakMap<
+  RampProviderContext,
+  Promise<RampSession>
+>();
+const identityUsers = new WeakMap<RampIdentity, RampUser>();
 
 // ---- Private helpers ----
 
@@ -82,11 +102,27 @@ function assertDeadline(context: RampProviderContext): void {
 
 function cacheRequestOptions(context: RampProviderContext) {
   assertDeadline(context);
-  return {
-    abortSignal: AbortSignal.timeout(
-      Math.max(1, context.deadline - Date.now()),
-    ),
-  };
+  try {
+    return awsOptions(context.deadline);
+  } catch {
+    throw new ServiceUnavailableError({
+      message: "Ramp provider deadline exceeded.",
+    });
+  }
+}
+
+function assertNamespace(
+  context: RampProviderContext,
+  namespace: string,
+): void {
+  const currentNamespace = namespaceForBaseUrl(
+    context.environmentConfig.RampApiBaseUrl,
+  );
+  if (namespace !== currentNamespace) {
+    throw new ServiceUnavailableError({
+      message: `Ramp namespace drifted from ${namespace} to ${currentNamespace}.`,
+    });
+  }
 }
 
 // One bounded Ramp HTTP request: deadline-bound, size-capped body, no redirects
@@ -100,7 +136,7 @@ async function rampRequest(
   const controller = new AbortController();
   const timeout = setTimeout(
     () => controller.abort(),
-    context.deadline - Date.now(),
+    Math.max(1, context.deadline - Date.now()),
   );
   try {
     const response = await fetch(url, {
@@ -147,7 +183,8 @@ async function rampRequest(
         body = undefined;
       }
     }
-    assertDeadline(context);
+    // Do NOT throw after a completed response was read and parsed: discarding a
+    // valid 200 PATCH response at deadline+1ms would falsely mark it unconfirmed.
     return { status: response.status, headers: response.headers, body };
   } catch (error) {
     if (error instanceof ServiceUnavailableError) {
@@ -167,11 +204,46 @@ async function rampRequest(
   }
 }
 
-// One client-credentials session: cached access token plus the integration's
-// immutable business id, both keyed by URL and credential digest.
-async function acquireSession(
-  context: RampProviderContext,
-): Promise<{ token: string; businessId: string }> {
+// The access token can change fund limits, and the cache table is shared with
+// other features, so it is cached encrypted under a key derived from the client
+// secret. Only holders of the Ramp credentials can use a cached token.
+function tokenCacheKey(clientSecret: string): Buffer {
+  return Buffer.from(
+    hkdfSync("sha256", clientSecret, "", "ramp-access-token-cache", 32),
+  );
+}
+
+function encryptToken(token: string, clientSecret: string): string {
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", tokenCacheKey(clientSecret), iv);
+  const ciphertext = Buffer.concat([
+    cipher.update(token, "utf8"),
+    cipher.final(),
+  ]);
+  return Buffer.concat([iv, cipher.getAuthTag(), ciphertext]).toString(
+    "base64",
+  );
+}
+
+function decryptToken(sealed: string, clientSecret: string): string | null {
+  try {
+    const data = Buffer.from(sealed, "base64");
+    const decipher = createDecipheriv(
+      "aes-256-gcm",
+      tokenCacheKey(clientSecret),
+      data.subarray(0, 12),
+    );
+    decipher.setAuthTag(data.subarray(12, 28));
+    return Buffer.concat([
+      decipher.update(data.subarray(28)),
+      decipher.final(),
+    ]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+
+function sessionCacheKeys(context: RampProviderContext) {
   const clientId = context.secretConfig.ramp_client_id;
   const clientSecret = context.secretConfig.ramp_client_secret;
   if (!clientId || !clientSecret) {
@@ -180,24 +252,72 @@ async function acquireSession(
     });
   }
   const baseUrl = context.environmentConfig.RampApiBaseUrl;
-  // Hash the tuple so separators cannot alias two credential pairs.
   const digest = createHash("sha256")
     .update(JSON.stringify([clientId, clientSecret]))
     .digest("hex");
+  return {
+    clientId,
+    clientSecret,
+    baseUrl,
+    tokenKey: `ramp_access_token_${baseUrl}_${digest}`,
+    businessKey: `ramp_business_${baseUrl}_${digest}`,
+  };
+}
 
-  const tokenKey = `ramp_access_token_${baseUrl}_${digest}`;
-  const cachedToken = await getItemFromCache(
-    context.dynamoClient,
-    tokenKey,
-    cacheRequestOptions(context),
-  ).catch(() => {
-    throw new ServiceUnavailableError({
-      message: "Ramp token cache unavailable.",
-    });
-  });
+async function invalidateCachedToken(
+  context: RampProviderContext,
+): Promise<void> {
+  contextSessions.delete(context);
+  const { tokenKey } = sessionCacheKeys(context);
+  await context.dynamoClient
+    .send(
+      new DeleteItemCommand({
+        TableName: genericConfig.CacheDynamoTableName,
+        Key: marshall({ primaryKey: tokenKey }),
+      }),
+      cacheRequestOptions(context),
+    )
+    .catch(() => undefined);
+}
+
+async function fetchSession(
+  context: RampProviderContext,
+  forceFreshToken = false,
+): Promise<RampSession> {
+  const { clientId, clientSecret, baseUrl, tokenKey, businessKey } =
+    sessionCacheKeys(context);
+
+  const [cachedToken, cachedBusiness] = await Promise.all([
+    forceFreshToken
+      ? Promise.resolve(null)
+      : getItemFromCache(
+          context.dynamoClient,
+          tokenKey,
+          cacheRequestOptions(context),
+        ).catch(() => {
+          throw new ServiceUnavailableError({
+            message: "Ramp token cache unavailable.",
+          });
+        }),
+    getItemFromCache(
+      context.dynamoClient,
+      businessKey,
+      cacheRequestOptions(context),
+    ).catch(() => {
+      throw new ServiceUnavailableError({
+        message: "Ramp business cache unavailable.",
+      });
+    }),
+  ]);
+
+  const decryptedToken =
+    cachedToken && typeof cachedToken.encryptedToken === "string"
+      ? decryptToken(cachedToken.encryptedToken, clientSecret)
+      : null;
+
   let token: string;
-  if (cachedToken && typeof cachedToken.token === "string") {
-    token = cachedToken.token;
+  if (decryptedToken) {
+    token = decryptedToken;
   } else {
     const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString(
       "base64",
@@ -234,7 +354,9 @@ async function acquireSession(
     await insertItemIntoCache(
       context.dynamoClient,
       tokenKey,
-      { token: parsed.data.access_token },
+      {
+        encryptedToken: encryptToken(parsed.data.access_token, clientSecret),
+      },
       expireAt,
       cacheRequestOptions(context),
     ).catch(() => {
@@ -245,16 +367,6 @@ async function acquireSession(
     token = parsed.data.access_token;
   }
 
-  const businessKey = `ramp_business_${baseUrl}_${digest}`;
-  const cachedBusiness = await getItemFromCache(
-    context.dynamoClient,
-    businessKey,
-    cacheRequestOptions(context),
-  ).catch(() => {
-    throw new ServiceUnavailableError({
-      message: "Ramp business cache unavailable.",
-    });
-  });
   let businessId: string;
   if (cachedBusiness && typeof cachedBusiness.businessId === "string") {
     businessId = cachedBusiness.businessId;
@@ -292,9 +404,45 @@ async function acquireSession(
   return { token, businessId };
 }
 
+// One client-credentials session per invocation: memoized on context so repeated
+// provider operations in the same request don't re-read Dynamo cache.
+async function acquireSession(
+  context: RampProviderContext,
+  forceFreshToken = false,
+): Promise<RampSession> {
+  if (forceFreshToken) {
+    await invalidateCachedToken(context);
+  }
+  const existing = contextSessions.get(context);
+  if (existing) {
+    return existing;
+  }
+  const promise = fetchSession(context, forceFreshToken).catch((error) => {
+    contextSessions.delete(context);
+    throw error;
+  });
+  contextSessions.set(context, promise);
+  return promise;
+}
+
+async function loadVerifiedSession(
+  context: RampProviderContext,
+  namespace: string,
+  expectedBusinessId: string,
+): Promise<RampSession> {
+  assertNamespace(context, namespace);
+  const session = await acquireSession(context);
+  if (session.businessId !== expectedBusinessId) {
+    throw new ServiceUnavailableError({
+      message: "Ramp integration business drifted.",
+    });
+  }
+  return session;
+}
+
 // Fail closed on any next-page URL that is not the exact configured endpoint,
-// path, and required filters: a foreign or filter-dropping page must never
-// produce a silently partial list.
+// path, and required filters. Multi-value filters (CSV or repeated query params)
+// are compared as normalized sets so reordering doesn't falsely reject pages.
 function assertNextPageUrl(
   next: string,
   baseUrl: string,
@@ -320,7 +468,16 @@ function assertNextPageUrl(
     });
   }
   for (const [key, value] of Object.entries(requiredFilters)) {
-    if (parsed.searchParams.get(key) !== value) {
+    const expectedValues = value.split(",").filter(Boolean).sort();
+    const actualValues = parsed.searchParams
+      .getAll(key)
+      .flatMap((entry) => entry.split(","))
+      .filter(Boolean)
+      .sort();
+    if (
+      actualValues.length !== expectedValues.length ||
+      actualValues.some((entry, idx) => entry !== expectedValues[idx])
+    ) {
       throw new ServiceUnavailableError({
         message: `Ramp next-page URL dropped required filter ${key}.`,
       });
@@ -328,9 +485,33 @@ function assertNextPageUrl(
   }
 }
 
+async function authenticatedRead(
+  context: RampProviderContext,
+  initialToken: string,
+  url: string,
+): Promise<{
+  status: number;
+  headers: Headers;
+  body: unknown;
+  token: string;
+}> {
+  const first = await rampRequest(context, url, {
+    headers: { Authorization: `Bearer ${initialToken}` },
+  });
+  if (first.status !== 401) {
+    return { ...first, token: initialToken };
+  }
+  // A cached token may have been revoked early; refresh once for read calls.
+  const refreshed = await acquireSession(context, true);
+  const retry = await rampRequest(context, url, {
+    headers: { Authorization: `Bearer ${refreshed.token}` },
+  });
+  return { ...retry, token: refreshed.token };
+}
+
 async function fetchAllPages<S extends z.ZodTypeAny>(
   context: RampProviderContext,
-  token: string,
+  initialToken: string,
   path: string,
   requiredFilters: Record<string, string>,
   itemSchema: S,
@@ -340,18 +521,17 @@ async function fetchAllPages<S extends z.ZodTypeAny>(
     page_size: String(PAGE_SIZE),
     ...requiredFilters,
   });
-  const firstUrl = `${baseUrl}${path}?${params.toString()}`;
   const collected: z.infer<S>[] = [];
-  let next: string | null = firstUrl;
+  let next: string | null = `${baseUrl}${path}?${params.toString()}`;
+  let token = initialToken;
   for (let page = 0; page < MAX_PAGES && next !== null; page++) {
     assertDeadline(context);
     assertNextPageUrl(next, baseUrl, path, requiredFilters);
-    const { status, body } = await rampRequest(context, next, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    if (status !== 200) {
+    const result = await authenticatedRead(context, token, next);
+    token = result.token;
+    if (result.status !== 200) {
       throw new ServiceUnavailableError({
-        message: `Ramp list request failed (HTTP ${status}).`,
+        message: `Ramp list request failed (HTTP ${result.status}).`,
       });
     }
     const parsed = z
@@ -359,7 +539,7 @@ async function fetchAllPages<S extends z.ZodTypeAny>(
         data: z.array(itemSchema),
         page: z.object({ next: z.string().nullable() }),
       })
-      .safeParse(body);
+      .safeParse(result.body);
     if (!parsed.success) {
       throw new ServiceUnavailableError({
         message: "Ramp list response was malformed.",
@@ -379,13 +559,11 @@ async function fetchAllPages<S extends z.ZodTypeAny>(
 async function fetchResource<T extends z.ZodTypeAny>(
   context: RampProviderContext,
   token: string,
-  path: string,
+  url: string,
   resource: "user" | "fund",
   schema: T,
 ): Promise<z.infer<T> | null> {
-  const { status, body } = await rampRequest(context, path, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
+  const { status, body } = await authenticatedRead(context, token, url);
   if (status === 404 && rampErrorResponseSchema.safeParse(body).success) {
     return null;
   }
@@ -403,42 +581,25 @@ async function fetchResource<T extends z.ZodTypeAny>(
   return parsed.data;
 }
 
-function assertNamespace(
-  context: RampProviderContext,
-  namespace: string,
-): void {
-  const currentNamespace = namespaceForBaseUrl(
-    context.environmentConfig.RampApiBaseUrl,
-  );
-  if (namespace !== currentNamespace) {
-    throw new ServiceUnavailableError({
-      message: `Ramp namespace drifted from ${namespace} to ${currentNamespace}.`,
-    });
-  }
-}
-
 function isEligibleFund(fund: RampFundResource): boolean {
   if (fund.state !== "ACTIVE") {
     return false;
   }
   const restrictions = fund.spending_restrictions;
-  if (restrictions === null) {
-    return false;
-  }
-  if (restrictions.interval !== "TOTAL") {
-    return false;
-  }
-  if (restrictions.temporary_limit !== null) {
+  if (
+    restrictions === null ||
+    restrictions.interval !== "TOTAL" ||
+    restrictions.temporary_limit !== null
+  ) {
     return false;
   }
   const limit = restrictions.limit;
-  if (limit === null) {
-    return false;
-  }
-  if (limit.currency_code !== "USD") {
-    return false;
-  }
-  return Number.isSafeInteger(limit.amount) && limit.amount >= 0;
+  return (
+    limit !== null &&
+    limit.currency_code === "USD" &&
+    Number.isSafeInteger(limit.amount) &&
+    limit.amount >= 0
+  );
 }
 
 function isAdministrator(user: RampUser): boolean {
@@ -465,6 +626,15 @@ function userHasFundAccess(
 }
 
 // ---- Exported provider operations ----
+
+// Pre-acquire a verified session before entering `applying` so transient cache
+// or OAuth failures defer cleanly while still `pending`.
+export async function acquireVerifiedRampSession(
+  context: RampProviderContext,
+  target: Pick<RampTarget, "namespace" | "businessId">,
+): Promise<RampSession> {
+  return loadVerifiedSession(context, target.namespace, target.businessId);
+}
 
 // Resolve a verified Entra token to its matching active Ramp user, or null.
 export async function resolveRampIdentity({
@@ -517,15 +687,21 @@ export async function resolveRampIdentity({
     }
   }
 
+  const aliasList = [...aliases];
+  const aliasResults = await Promise.all(
+    aliasList.map((alias) =>
+      fetchAllPages(
+        context,
+        token,
+        USERS_PATH,
+        { email: alias },
+        rampUserSchema,
+      ).then((users) => ({ alias, users })),
+    ),
+  );
+
   const matches = new Map<string, RampUser>();
-  for (const alias of aliases) {
-    const users = await fetchAllPages(
-      context,
-      token,
-      USERS_PATH,
-      { email: alias },
-      rampUserSchema,
-    );
+  for (const { alias, users } of aliasResults) {
     for (const user of users) {
       if (user.email.trim().toLowerCase() === alias) {
         matches.set(user.id, user);
@@ -551,13 +727,15 @@ export async function resolveRampIdentity({
     return null;
   }
 
-  return {
+  const identity: RampIdentity = {
     namespace,
     businessId,
     rampUserId: user.id,
     creatorTenantId: tid,
     creatorObjectId: oid,
   };
+  identityUsers.set(identity, user);
+  return identity;
 }
 
 // Eligible funds an identity may target: admins/owners see all; others only
@@ -569,20 +747,20 @@ export async function listEligibleRampFunds({
   context: RampProviderContext;
   identity: RampIdentity;
 }): Promise<RampFund[]> {
-  assertNamespace(context, identity.namespace);
-  const { token, businessId } = await acquireSession(context);
-  if (businessId !== identity.businessId) {
-    throw new ServiceUnavailableError({
-      message: "Ramp integration business drifted.",
-    });
-  }
-  const user = await fetchResource(
+  const { token, businessId } = await loadVerifiedSession(
     context,
-    token,
-    `${context.environmentConfig.RampApiBaseUrl}${USERS_PATH}/${identity.rampUserId}`,
-    "user",
-    rampUserSchema,
+    identity.namespace,
+    identity.businessId,
   );
+  const user =
+    identityUsers.get(identity) ??
+    (await fetchResource(
+      context,
+      token,
+      `${context.environmentConfig.RampApiBaseUrl}${USERS_PATH}/${identity.rampUserId}`,
+      "user",
+      rampUserSchema,
+    ));
   if (
     !user ||
     user.status !== "USER_ACTIVE" ||
@@ -619,40 +797,48 @@ export async function listEligibleRampFunds({
 export async function validateRampTarget({
   context,
   target,
+  resolvedIdentity,
 }: {
   context: RampProviderContext;
-  target: RampTarget;
+  target: Omit<RampTarget, "fundName">;
+  resolvedIdentity?: RampIdentity;
 }): Promise<RampTargetValidation> {
-  assertNamespace(context, target.namespace);
-  const { token, businessId } = await acquireSession(context);
-  if (businessId !== target.businessId) {
-    throw new ServiceUnavailableError({
-      message: "Ramp integration business drifted.",
-    });
-  }
-
-  const baseUrl = context.environmentConfig.RampApiBaseUrl;
-  const fund = await fetchResource(
+  const { token, businessId } = await loadVerifiedSession(
     context,
-    token,
-    `${baseUrl}${FUNDS_PATH}/${target.fundId}`,
-    "fund",
-    rampFundResourceSchema,
+    target.namespace,
+    target.businessId,
   );
+  const baseUrl = context.environmentConfig.RampApiBaseUrl;
+  const cachedUser =
+    resolvedIdentity && resolvedIdentity.rampUserId === target.rampUserId
+      ? identityUsers.get(resolvedIdentity)
+      : undefined;
+
+  const [fund, user] = await Promise.all([
+    fetchResource(
+      context,
+      token,
+      `${baseUrl}${FUNDS_PATH}/${target.fundId}`,
+      "fund",
+      rampFundResourceSchema,
+    ),
+    cachedUser
+      ? Promise.resolve(cachedUser)
+      : fetchResource(
+          context,
+          token,
+          `${baseUrl}${USERS_PATH}/${target.rampUserId}`,
+          "user",
+          rampUserSchema,
+        ),
+  ]);
+
   if (fund === null || fund.state === "TERMINATED") {
     return { status: "fund_missing" };
   }
   if (!isEligibleFund(fund)) {
     return { status: "fund_ineligible" };
   }
-
-  const user = await fetchResource(
-    context,
-    token,
-    `${baseUrl}${USERS_PATH}/${target.rampUserId}`,
-    "user",
-    rampUserSchema,
-  );
   if (
     !user ||
     user.status !== "USER_ACTIVE" ||
@@ -671,9 +857,14 @@ export async function validateRampTarget({
       { user_id: target.rampUserId, member_roles: "OWNER,COOWNER" },
       rampFundResourceSchema,
     );
-    appearsInOwnerFilteredList = ownerFunds.some(
+    const listedFund = ownerFunds.find(
       (candidate) => candidate.id === target.fundId,
     );
+    // Fresh fund GET and filtered-list data must agree on eligibility & access.
+    appearsInOwnerFilteredList =
+      listedFund !== undefined &&
+      isEligibleFund(listedFund) &&
+      userHasFundAccess(user, listedFund, true);
   }
   if (!userHasFundAccess(user, fund, appearsInOwnerFilteredList)) {
     return { status: "access_revoked" };
@@ -681,7 +872,6 @@ export async function validateRampTarget({
 
   const limit = fund.spending_restrictions?.limit;
   if (!limit) {
-    // isEligibleFund guarantees a finite USD limit; the type is nullable.
     throw new ServiceUnavailableError({
       message: "Eligible fund is missing its limit.",
     });
@@ -701,11 +891,13 @@ export async function setRampFundLimit({
   target,
   amountCents,
   idempotencyKey,
+  session,
 }: {
   context: RampProviderContext;
   target: RampTarget;
   amountCents: number;
   idempotencyKey: string;
+  session?: RampSession;
 }): Promise<RampFundLimitResult> {
   if (
     !Number.isSafeInteger(amountCents) ||
@@ -727,13 +919,10 @@ export async function setRampFundLimit({
       evidence: "Production Ramp credits are disabled; no PATCH dispatched.",
     };
   }
-  let token: string;
-  let businessId: string;
+  let resolvedSession: RampSession;
   try {
     assertNamespace(context, target.namespace);
-    const session = await acquireSession(context);
-    token = session.token;
-    businessId = session.businessId;
+    resolvedSession = session ?? (await acquireSession(context));
   } catch (error) {
     return {
       status: "rejected",
@@ -743,26 +932,26 @@ export async function setRampFundLimit({
           : "Pre-write provider check failed.",
     };
   }
-  if (businessId !== target.businessId) {
+  if (resolvedSession.businessId !== target.businessId) {
     return {
       status: "rejected",
       evidence: "Ramp integration business drifted before write.",
     };
   }
-
   if (Date.now() >= context.deadline) {
     return {
       status: "rejected",
       evidence: "Provider deadline expired; no PATCH dispatched.",
     };
   }
+
   const url = `${context.environmentConfig.RampApiBaseUrl}${FUNDS_PATH}/${target.fundId}`;
   let response: { status: number; headers: Headers; body: unknown };
   try {
     response = await rampRequest(context, url, {
       method: "PATCH",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${resolvedSession.token}`,
         "Content-Type": "application/json",
         "X-Idempotency-Key": idempotencyKey,
       },
@@ -806,7 +995,6 @@ export async function setRampFundLimit({
     };
   }
   if (response.status !== 200) {
-    // Includes redirects: a 3xx/status-only response cannot prove non-execution.
     return { status: "unconfirmed", evidence: evidence() };
   }
 

@@ -2,6 +2,7 @@ import {
   DynamoDBClient,
   GetItemCommand,
   PutItemCommand,
+  QueryCommand,
   TransactWriteItem,
   TransactWriteItemsCommand,
   UpdateItemCommand,
@@ -21,15 +22,14 @@ import {
   SQSMessageMetadata,
   SQSPayload,
 } from "common/types/sqsMessage.js";
-import { isConditionalCheckFailed } from "api/utils.js";
+import { isConditionalCheckFailed, isConditionFailure } from "api/utils.js";
 import {
   awsOptions,
-  getPaymentMethodDescriptionString,
+  describeSupportedPaymentMethod,
   getPaymentMethodForPaymentIntent,
+  getStripeNetProceeds,
   getStripePaymentIntentData,
   stripeRequestOptions,
-  SupportedStripePaymentMethod,
-  supportedStripePaymentMethods,
 } from "../stripe.js";
 import Stripe from "stripe";
 import * as z from "zod/v4";
@@ -40,6 +40,16 @@ const stripeId = z.string().min(1);
 const tableName = genericConfig.StripePaymentsDynamoTableName;
 export const NOTICE_DELAY_MS = 600_000;
 export const APPLY_GRACE_MS = 90_000;
+
+// Shared primary-region clients: settlement writes never blindly retry
+// (maxAttempts: 1); route reads are idempotent and keep SDK default retries.
+export const primaryDynamoClient = new DynamoDBClient({
+  region: "us-east-2",
+  maxAttempts: 1,
+});
+export const routeReadClient = new DynamoDBClient({ region: "us-east-2" });
+
+export { isConditionFailure };
 
 export const stripeLinkRouteSchema = z
   .object({
@@ -66,6 +76,17 @@ export type StripeLinkSettlementKey = {
   stripeAccountId: string;
   livemode: boolean;
   paymentIntentId: string;
+};
+
+export type PresentationLinkEntry = {
+  userId: string;
+  invoiceId: string;
+  amount?: number;
+  priceId?: string;
+  productId?: string;
+  callbackUrl?: string;
+  signingSecret?: string;
+  rampFund?: unknown;
 };
 
 const plannedNoticeSchema = z.object({
@@ -110,6 +131,7 @@ const settlementBaseSchema = z.object({
   callbackQueued: z.literal(true).optional(),
   deactivated: z.literal(true).optional(),
   ownerEmailQueuedVersion: z.number().int().positive().optional(),
+  continuationDueAt: timestamp.optional(),
 });
 const pendingSchema = settlementBaseSchema.extend({
   state: z.literal("pending"),
@@ -230,14 +252,14 @@ export const stripeLinkSettlementSchema = z
   });
 export type Settlement = z.infer<typeof stripeLinkSettlementSchema>;
 export type PendingSettlement = z.infer<typeof pendingSchema>;
-type ApplyingSettlement = z.infer<typeof applyingSchema>;
+export type ApplyingSettlement = z.infer<typeof applyingSchema>;
 export type ResolvedSettlement = z.infer<typeof resolvedSchema>;
 const fundControlSchema = z.object({
   activeSettlementKey: z.string().min(1).optional(),
   pauseToken: z.string().min(1).optional(),
   lastConfirmedLimitCents: cents.optional(),
 });
-type FundControl = z.infer<typeof fundControlSchema>;
+export type FundControl = z.infer<typeof fundControlSchema>;
 
 // Include account AND mode everywhere; a bare PaymentIntent ID is not an owner.
 function settlementKey(key: StripeLinkSettlementKey) {
@@ -259,12 +281,6 @@ function fundKey(route: StripeLinkRoute) {
 }
 function idOf(value: string | { id: string } | null | undefined) {
   return typeof value === "string" ? value : value?.id;
-}
-export function conditionFailure(error: unknown) {
-  return (
-    isConditionalCheckFailed(error) ||
-    (error instanceof Error && error.name === "TransactionCanceledException")
-  );
 }
 
 type AttributeNames = Record<string, string>;
@@ -371,6 +387,65 @@ export async function getStripeLinkRoute({
   );
   return item ? stripeLinkRouteSchema.parse(item) : null;
 }
+
+/**
+ * Resolve a Stripe payment link for webhooks and subscriber callbacks.
+ * Ordinary links with a single presentation row never read the primary-region
+ * route table. Targeted links (and missing/ambiguous presentation lookups)
+ * consult the authoritative immutable route in us-east-2 so expired or
+ * duplicated presentation rows cannot lose or block a targeted link.
+ */
+export async function resolveStripeLinkForEvent({
+  regionalDynamoClient,
+  linkId,
+  deadline,
+  primaryRouteClient = routeReadClient,
+}: {
+  regionalDynamoClient: DynamoDBClient;
+  linkId: string;
+  deadline?: number;
+  primaryRouteClient?: DynamoDBClient;
+}): Promise<{
+  route: StripeLinkRoute | null;
+  presentation: PresentationLinkEntry | undefined;
+  ambiguousPresentationCount: number;
+}> {
+  const response = await regionalDynamoClient.send(
+    new QueryCommand({
+      TableName: genericConfig.StripeLinksDynamoTableName,
+      IndexName: "LinkIdIndex",
+      KeyConditionExpression: "linkId = :linkId",
+      ExpressionAttributeValues: {
+        ":linkId": { S: linkId },
+      },
+    }),
+    awsOptions(deadline),
+  );
+  const items = response?.Items ?? [];
+  const presentation =
+    items.length === 1
+      ? (unmarshall(items[0]) as PresentationLinkEntry)
+      : undefined;
+
+  if (presentation && !presentation.rampFund) {
+    return { route: null, presentation, ambiguousPresentationCount: 0 };
+  }
+
+  const route = await getStripeLinkRoute({
+    dynamoClient: primaryRouteClient,
+    linkId,
+    deadline,
+  });
+  if (route) {
+    return { route, presentation, ambiguousPresentationCount: 0 };
+  }
+  return {
+    route: null,
+    presentation,
+    ambiguousPresentationCount: items.length > 1 ? items.length : 0,
+  };
+}
+
 export async function readSettlement(
   dynamoClient: DynamoDBClient,
   key: StripeLinkSettlementKey,
@@ -379,6 +454,7 @@ export async function readSettlement(
   const item = await readStrong(dynamoClient, settlementKey(key), deadline);
   return item ? stripeLinkSettlementSchema.parse(item) : null;
 }
+
 export async function readControl(
   dynamoClient: DynamoDBClient,
   route: StripeLinkRoute,
@@ -387,6 +463,7 @@ export async function readControl(
   const item = await readStrong(dynamoClient, fundKey(route), deadline);
   return fundControlSchema.parse(item ?? {});
 }
+
 function assertAssociation(
   record: Settlement,
   session: Stripe.Checkout.Session,
@@ -417,6 +494,7 @@ export async function recordStripeLinkPayment({
   stripeAccountId,
   livemode,
   deadline,
+  route: prefetchedRoute,
 }: {
   dynamoClient: DynamoDBClient;
   stripeClient: Stripe;
@@ -427,6 +505,7 @@ export async function recordStripeLinkPayment({
   stripeAccountId: string;
   livemode: boolean;
   deadline: number;
+  route?: StripeLinkRoute;
 }): Promise<StripeLinkSettlementKey | null> {
   const paymentIntentId = idOf(session.payment_intent);
   const linkId = idOf(session.payment_link);
@@ -447,7 +526,9 @@ export async function recordStripeLinkPayment({
     assertAssociation(existing, session, key);
     return key;
   }
-  const route = await getStripeLinkRoute({ dynamoClient, linkId, deadline });
+  const route =
+    prefetchedRoute ??
+    (await getStripeLinkRoute({ dynamoClient, linkId, deadline }));
   if (!route) {
     return null;
   }
@@ -459,18 +540,21 @@ export async function recordStripeLinkPayment({
       message: "Stripe integration does not match this payment link.",
     });
   }
-  const providerSession = await stripeClient.checkout.sessions.retrieve(
-    session.id,
-    {},
-    stripeRequestOptions(deadline),
-  );
-  const intent = await getStripePaymentIntentData({
-    stripeClient,
-    stripeApiKey: secretConfig.stripe_secret_key,
-    paymentIntentId,
-    expand: ["latest_charge.balance_transaction", "payment_method"],
-    requestOptions: stripeRequestOptions(deadline),
-  });
+
+  const [providerSession, intent] = await Promise.all([
+    stripeClient.checkout.sessions.retrieve(
+      session.id,
+      {},
+      stripeRequestOptions(deadline),
+    ),
+    getStripePaymentIntentData({
+      stripeClient,
+      stripeApiKey: secretConfig.stripe_secret_key,
+      paymentIntentId,
+      expand: ["latest_charge.balance_transaction", "payment_method"],
+      requestOptions: stripeRequestOptions(deadline),
+    }),
+  ]);
   if (
     providerSession.id !== session.id ||
     idOf(providerSession.payment_link) !== linkId ||
@@ -500,11 +584,15 @@ export async function recordStripeLinkPayment({
     paymentIntentData: intent,
     requestOptions: stripeRequestOptions(deadline),
   });
-  const methodType = method.type as SupportedStripePaymentMethod;
-  if (!supportedStripePaymentMethods.includes(methodType)) {
-    throw new ValidationError({
-      message: "Unsupported Stripe payment method.",
-    });
+  let initialProceeds: ReturnType<typeof getStripeNetProceeds> = null;
+  try {
+    const candidate = getStripeNetProceeds(intent);
+    if (candidate && candidate.grossCents === session.amount_total) {
+      initialProceeds = candidate;
+    }
+  } catch {
+    // Let the settlement worker classify invalid proceeds durably.
+    initialProceeds = null;
   }
   const record = pendingSchema.parse({
     ...settlementKey(key),
@@ -517,13 +605,10 @@ export async function recordStripeLinkPayment({
     currency: "usd",
     payerName: providerSession.customer_details?.name ?? null,
     payerEmail: providerSession.customer_details?.email ?? null,
-    paymentMethod:
-      getPaymentMethodDescriptionString({
-        paymentMethod: method,
-        paymentMethodType: methodType,
-      }) ?? null,
+    paymentMethod: describeSupportedPaymentMethod(method),
     waitDeadline: Date.now() + 3_600_000,
     state: "pending",
+    ...(initialProceeds ? { proceeds: initialProceeds } : {}),
   });
   try {
     await dynamoClient.send(
@@ -565,7 +650,11 @@ export async function enqueueStripeLinkSettlement({
     {
       function: AvailableSQSFunctions.ProcessStripeLinkSettlement,
       metadata,
-      payload: key,
+      payload: {
+        stripeAccountId: key.stripeAccountId,
+        livemode: key.livemode,
+        paymentIntentId: key.paymentIntentId,
+      },
     };
   await sqsClient.send(
     new SendMessageCommand({
@@ -575,6 +664,85 @@ export async function enqueueStripeLinkSettlement({
     }),
     awsOptions(deadline),
   );
+}
+
+// Only one worker processes a settlement at a time. Returns the updated
+// settlement record on acquisition, or null if the record is missing or the
+// lease is currently held.
+export async function acquireSettlementLease(
+  dynamoClient: DynamoDBClient,
+  key: StripeLinkSettlementKey,
+  leaseId: string,
+  leaseUntil: number,
+  deadline: number,
+): Promise<Settlement | null> {
+  try {
+    const result = await dynamoClient.send(
+      new UpdateItemCommand({
+        TableName: tableName,
+        Key: marshall(settlementKey(key)),
+        UpdateExpression: "SET leaseId = :id, leaseUntil = :until",
+        ConditionExpression:
+          "attribute_exists(primaryKey) AND (attribute_not_exists(leaseUntil) OR leaseUntil < :now)",
+        ExpressionAttributeValues: marshall({
+          ":id": leaseId,
+          ":until": leaseUntil,
+          ":now": Date.now(),
+        }),
+        ReturnValues: "ALL_NEW",
+      }),
+      awsOptions(deadline),
+    );
+    if (result?.Attributes) {
+      return stripeLinkSettlementSchema.parse(unmarshall(result.Attributes));
+    }
+    return await readSettlement(dynamoClient, key, deadline);
+  } catch (error) {
+    if (isConditionalCheckFailed(error)) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+// Release the lease. Pass a timestamp to record when the next continuation is
+// due, `null` to clear continuationDueAt upon completion, or `undefined` to
+// release the lease while leaving any existing continuationDueAt untouched.
+export async function releaseSettlementLease(
+  dynamoClient: DynamoDBClient,
+  key: StripeLinkSettlementKey,
+  leaseId: string,
+  deadline: number,
+  continuationDueAt?: number | null,
+) {
+  const updateExpression =
+    typeof continuationDueAt === "number"
+      ? "SET continuationDueAt = :due REMOVE leaseId, leaseUntil"
+      : continuationDueAt === null
+        ? "REMOVE leaseId, leaseUntil, continuationDueAt"
+        : "REMOVE leaseId, leaseUntil";
+  try {
+    await dynamoClient.send(
+      new UpdateItemCommand({
+        TableName: tableName,
+        Key: marshall(settlementKey(key)),
+        UpdateExpression: updateExpression,
+        ConditionExpression: "leaseId = :id",
+        ExpressionAttributeValues: marshall({
+          ":id": leaseId,
+          ...(typeof continuationDueAt === "number"
+            ? { ":due": continuationDueAt }
+            : {}),
+        }),
+      }),
+      awsOptions(deadline),
+    );
+  } catch (error) {
+    if (!isConditionalCheckFailed(error)) {
+      throw error;
+    }
+    // The lease already lapsed and may belong to another worker now.
+  }
 }
 
 // These are concrete financial operations, not retries of a stale transaction.
@@ -604,6 +772,7 @@ export async function claimFund(
     deadline,
   );
 }
+
 export async function beginUpdate(
   dynamoClient: DynamoDBClient,
   route: StripeLinkRoute,
@@ -645,6 +814,7 @@ export async function beginUpdate(
     deadline,
   );
 }
+
 export async function resolvePending(
   dynamoClient: DynamoDBClient,
   route: StripeLinkRoute,
@@ -682,7 +852,7 @@ export async function resolvePending(
     [
       updateItem(
         settlementKey(record),
-        "SET #state = :resolved, outcome = :outcome, outcomeVersion = :version, outcomeRecordedAt = :recordedAt",
+        "SET #state = :resolved, outcome = :outcome, outcomeVersion = :version, outcomeRecordedAt = :recordedAt REMOVE continuationDueAt",
         condition,
         values,
         { "#state": "state" },
@@ -707,6 +877,7 @@ export async function resolvePending(
     deadline,
   );
 }
+
 export async function finishApplying(
   dynamoClient: DynamoDBClient,
   route: StripeLinkRoute,
@@ -728,7 +899,7 @@ export async function finishApplying(
     [
       updateItem(
         settlementKey(record),
-        "SET #state = :resolved, outcome = :outcome, outcomeVersion = :version, outcomeRecordedAt = :recordedAt, providerEvidence = :evidence",
+        "SET #state = :resolved, outcome = :outcome, outcomeVersion = :version, outcomeRecordedAt = :recordedAt, providerEvidence = :evidence REMOVE continuationDueAt",
         "#state = :applying AND operationToken = :token",
         {
           ":resolved": "resolved",
