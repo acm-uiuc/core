@@ -16,6 +16,11 @@ export enum AvailableSQSFunctions {
   DispenseVendingItem = "dispenseVendingItem",
 }
 
+export const vendingDispensePayloadSchema = z.object({
+  vendId: z.uuid(),
+  slotId: z.string().min(1).max(500),
+});
+
 export const stripeLinkCallbackEventTypes = [
   "payment.succeeded",
   "payment.pending",
@@ -149,10 +154,7 @@ export const sqsPayloadSchemas = {
   ),
   [AvailableSQSFunctions.DispenseVendingItem]: createSQSSchema(
     AvailableSQSFunctions.DispenseVendingItem,
-    z.object({
-      vendId: z.uuid(),
-      slotId: z.string().min(1),
-    }),
+    vendingDispensePayloadSchema,
   ),
 } as const;
 

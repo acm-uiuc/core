@@ -73,8 +73,6 @@ export type GenericConfigType = {
   StoreInventoryTableName: string;
   StoreCartsOrdersTableName: string;
   StoreLimitsTableName: string;
-  VendingInventoryTableName: string;
-  VendingTransactionsTableName: string;
 };
 
 type EnvironmentConfigType = {
@@ -122,8 +120,6 @@ const genericConfig: GenericConfigType = {
   StoreInventoryTableName: "infra-core-api-store-inventory",
   StoreCartsOrdersTableName: "infra-core-api-store-carts",
   StoreLimitsTableName: "infra-core-api-store-limits",
-  VendingInventoryTableName: "infra-core-api-vending-inventory",
-  VendingTransactionsTableName: "infra-core-api-vending-transactions",
 } as const;
 
 const environmentConfig: EnvironmentConfigType = {
