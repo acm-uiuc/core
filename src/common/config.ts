@@ -144,6 +144,7 @@ const environmentConfig: EnvironmentConfigType = {
       "/infra-core-api/turnstile_secret_key",
       "/infra-core-api/listmonk_api_token",
       "/infra-core-api/store_stripe_endpoint_secret",
+      "/infra-core-api/vending_stripe_endpoint_secret",
     ],
     AadValidClientId: "39c28870-94e4-47ee-b4fb-affe0bf96c9f",
     LinkryBaseUrl: "https://core.aws.qa.acmuiuc.org",
@@ -163,7 +164,7 @@ const environmentConfig: EnvironmentConfigType = {
     OrgAdminGithubParentTeam: 14420860,
     GithubIdpSyncEnabled: false,
     AssetsBucketId: `427040638965-infra-core-api-assets-${genericConfig.AwsRegion}`,
-    AssetsBucketPublicUrl: 'core-assets.aws.qa.acmuiuc.org',
+    AssetsBucketPublicUrl: "core-assets.aws.qa.acmuiuc.org",
     ListmonkBaseUrl: "https://listmonk.acm.illinois.edu",
     ListmonkUsername: "coreapiqa",
     PaidMemberListmonkLists: [16],
@@ -209,7 +210,7 @@ const environmentConfig: EnvironmentConfigType = {
     OrgAdminGithubParentTeam: 12025214,
     GithubIdpSyncEnabled: true,
     AssetsBucketId: `298118738376-infra-core-api-assets-${genericConfig.AwsRegion}`,
-    AssetsBucketPublicUrl: 'core-assets.acm.illinois.edu',
+    AssetsBucketPublicUrl: "core-assets.acm.illinois.edu",
     ListmonkBaseUrl: "https://listmonk.acm.illinois.edu",
     ListmonkUsername: "coreapiprod",
     PaidMemberListmonkLists: [4, 17],
@@ -234,12 +235,13 @@ export type SecretConfig = {
   turnstile_secret_key: string;
   listmonk_api_token: string;
   store_stripe_endpoint_secret: string;
+  vending_stripe_endpoint_secret: string;
   cloudflare_infra_team_group_id?: string;
   cloudflare_member_config?: string;
 };
 
 const roleArns = {
-  Entra: process.env.EntraRoleArn
+  Entra: process.env.EntraRoleArn,
 };
 
 export const EVENT_CACHED_DURATION = 120;
