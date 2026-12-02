@@ -100,6 +100,7 @@ function getPaymentStatus({
   if (
     session.status === "complete" &&
     paymentIntent?.status === "requires_capture" &&
+    paymentIntent.amount_capturable > 0 &&
     paymentIntent.amount_capturable === session.amount_total
   ) {
     return VendingPaymentStatus.AUTHORIZED;
