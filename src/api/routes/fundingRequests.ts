@@ -8,11 +8,16 @@ import {
   DatabaseInsertError,
   InternalServerError,
   NotImplementedError,
+  ResourceConflictError,
   UnauthorizedError,
+  ValidationError,
 } from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import { assertAuthenticated } from "api/authenticated.js";
-import { TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
+import {
+  TransactionCanceledException,
+  TransactWriteItemsCommand,
+} from "@aws-sdk/client-dynamodb";
 import { marshall } from "@aws-sdk/util-dynamodb";
 import { genericConfig, notificationRecipients } from "common/config.js";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
@@ -28,14 +33,20 @@ import {
   formatCentsAsUsd,
   fundingRequestCreateSchema,
   fundingRequestDetail,
+  fundingRequestEditSchema,
   fundingRequestHistoryResponse,
   fundingRequestListQuery,
   fundingRequestListResponse,
   fundingRequestPostResponse,
   FundingRequestStatus,
+  formatFundingRequestStatus,
+  isEditableFundingRequestStatus,
 } from "common/types/fundingRequest.js";
 import {
+  buildFundingRequestEditItems,
+  diffFundingRequest,
   getAccessibleFundingRequest,
+  getAccessibleFundingRequestRow,
   getFundingRequestHistory,
   getFundingRequestScope,
   listFundingRequests,
@@ -61,6 +72,8 @@ async function assertCanManageFundingRequest({
   request: FastifyRequest;
   orgId: OrganizationId;
 }): Promise<void> {
+  // TODO: let the treasurer role skip this check, like ROOM_REQUEST_ADMIN
+  // in assertCanManageRoomRequest, once that role exists.
   if (!request.username) {
     throw new UnauthorizedError({ message: "User is not authenticated." });
   }
@@ -304,22 +317,110 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // PATCH /fundingRequests/:requestId — edit request info (requester, treasurer)
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().patch(
     "/:requestId",
     {
       schema: withRoles(
-        [],
+        [AppRoles.AT_LEAST_ONE_ORG_MANAGER],
         withTags(["Funding Requests"], {
-          summary: "Edit a funding request.",
+          summary:
+            "Edit a funding request. Only allowed while it is submitted or needs an update.",
           params: requestIdParams,
+          body: fundingRequestEditSchema,
+          response: {
+            200: {
+              description: "The funding request was updated.",
+              content: {
+                "application/json": {
+                  schema: z.object({
+                    id: z.string(),
+                  }),
+                },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const { requestId } = request.params;
+      const { reason, ...updates } = request.body;
+      if (Object.values(updates).every((v) => v === undefined)) {
+        throw new ValidationError({
+          message: "At least one field must be provided to update.",
+        });
+      }
+      const existing = await getAccessibleFundingRequestRow({
+        requestId,
+        username: request.username,
+        userRoles: request.userRoles,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        url: request.url,
+      });
+      await assertCanManageFundingRequest({
+        fastify,
+        request,
+        orgId: existing.orgId,
+      });
+      if (!isEditableFundingRequestStatus(existing.currentStatus)) {
+        throw new ResourceConflictError({
+          message: `Funding request cannot be edited while in the "${formatFundingRequestStatus(existing.currentStatus)}" state.`,
+        });
+      }
+      const diff = diffFundingRequest(existing, updates);
+      const changedFields = Object.keys(diff);
+      if (changedFields.length === 0) {
+        throw new ValidationError({
+          message: "The submitted values match the current funding request.",
+        });
+      }
+
+      const items = buildFundingRequestEditItems({
+        existing,
+        diff,
+        reason,
+        editedBy: request.username,
+        now: new Date().toISOString(),
+      });
+      const logStatement = buildAuditLogTransactPut({
+        entry: {
+          module: Modules.FUNDING_REQUESTS,
+          actor: request.username,
+          target: `${existing.semesterId}/${requestId}`,
+          requestId: request.id,
+          message: `Edited funding request. Changed fields: ${changedFields.join(", ")}.`,
+        },
+      });
+
+      try {
+        await fastify.dynamoClient.send(
+          new TransactWriteItemsCommand({
+            TransactItems: [...items, ...(logStatement ? [logStatement] : [])],
+          }),
+        );
+      } catch (e) {
+        if (e instanceof BaseError) {
+          throw e;
+        }
+        if (
+          e instanceof TransactionCanceledException &&
+          e.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed"
+        ) {
+          throw new ResourceConflictError({
+            message:
+              "This funding request changed while you were editing it. Reload the page and try again.",
+          });
+        }
+        request.log.error(e);
+        throw new DatabaseInsertError({
+          message: "Could not update funding request.",
+        });
+      }
+
+      return reply.status(200).send({ id: requestId });
+    }),
   );
 
   // POST /fundingRequests/:requestId/status — update status (treasurer)
@@ -362,7 +463,7 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     },
     assertAuthenticated(async (request, reply) => {
       const { requestId } = request.params;
-      await getAccessibleFundingRequest({
+      await getAccessibleFundingRequestRow({
         requestId,
         username: request.username,
         userRoles: request.userRoles,

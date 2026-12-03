@@ -3,7 +3,9 @@ import init from "../../src/api/server.js";
 import { mockClient } from "aws-sdk-client-mock";
 import {
   DynamoDBClient,
+  GetItemCommand,
   QueryCommand,
+  TransactionCanceledException,
   TransactWriteItemsCommand,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
@@ -34,6 +36,7 @@ const LEAD = "funding-lead@acm.illinois.edu";
 const TWO_ORG_LEAD = "funding-two-org-lead@acm.illinois.edu";
 const NO_ROLES = "funding-no-roles@acm.illinois.edu";
 const ALL_ROLES = "funding-all-roles@acm.illinois.edu";
+const VIEW_ALL_LEAD = "funding-view-all-lead@acm.illinois.edu";
 
 const rolesByUser: Record<string, AppRoles[]> = {
   [ADMIN]: [AppRoles.FUNDING_REQUEST_VIEW_ALL],
@@ -41,6 +44,10 @@ const rolesByUser: Record<string, AppRoles[]> = {
   [TWO_ORG_LEAD]: [AppRoles.AT_LEAST_ONE_ORG_MANAGER],
   [NO_ROLES]: [],
   [ALL_ROLES]: [...allAppRoles],
+  [VIEW_ALL_LEAD]: [
+    AppRoles.FUNDING_REQUEST_VIEW_ALL,
+    AppRoles.AT_LEAST_ONE_ORG_MANAGER,
+  ],
 };
 
 const jwtFor = (email: string) => createJwt(undefined, [], email);
@@ -545,5 +552,330 @@ describe("POST /api/v1/fundingRequests", () => {
 
     expect(response.statusCode).toBe(201);
     expect(ddbMock.commandCalls(TransactWriteItemsCommand).length).toBe(1);
+  });
+});
+
+const storedRow = (extra: Record<string, unknown> = {}) =>
+  marshall({
+    semesterId: "fa26",
+    "orgId#requestId": "C01#req-1",
+    requestId: "req-1",
+    orgId: "C01",
+    title: "Hackathon pizza",
+    description: "Pizza for 60 attendees at the fall hackathon.",
+    requestedAmountCents: 45000,
+    currentStatus: FundingRequestStatus.SUBMITTED,
+    createdBy: "someone@illinois.edu",
+    createdAt: "2026-10-20T12:00:00.000Z",
+    updatedAt: "2026-10-20T12:00:00.000Z",
+    expiresAt: 1900000000,
+    ...extra,
+  });
+
+const oneUrl = `${listUrl}/req-1`;
+
+const mockStoredRow = (extra: Record<string, unknown> = {}) => {
+  ddbMock
+    .on(QueryCommand, { IndexName: "RequestIdIndex" })
+    .resolves({ Items: [storedRow(extra)] });
+  ddbMock.on(GetItemCommand).resolves({ Item: storedRow(extra) });
+};
+
+describe("PATCH /api/v1/fundingRequests/:requestId", () => {
+  const editBody = {
+    title: "Hackathon pizza and drinks",
+    requestedAmountCents: 52000,
+    reason: "Added drinks to the order.",
+  };
+
+  const patchAs = (user: string, body: Record<string, unknown>) =>
+    supertest(app.server)
+      .patch(oneUrl)
+      .set("authorization", `Bearer ${jwtFor(user)}`)
+      .send(body);
+
+  const noWrites = () =>
+    expect(ddbMock.commandCalls(TransactWriteItemsCommand).length).toBe(0);
+
+  beforeEach(() => {
+    ddbMock.reset();
+    vi.mocked(getUserRoles).mockImplementation(
+      async (_client, user) => rolesByUser[user as string] ?? [],
+    );
+    vi.mocked(getUserOrgRoles).mockReset();
+    vi.mocked(getUserOrgRoles).mockResolvedValue([]);
+    mockStoredRow();
+    ddbMock.on(TransactWriteItemsCommand).resolves({});
+  });
+
+  test("Rejects a request with no token", async () => {
+    await app.ready();
+    const response = await supertest(app.server).patch(oneUrl).send(editBody);
+    expect(response.statusCode).toBe(401);
+  });
+
+  test("Rejects a user who does not lead any org", async () => {
+    await app.ready();
+    const response = await patchAs(NO_ROLES, editBody);
+    expect(response.statusCode).toBe(403);
+    noWrites();
+  });
+
+  test("Rejects a view-all user who is not a lead", async () => {
+    await app.ready();
+    const response = await patchAs(ADMIN, editBody);
+    expect(response.statusCode).toBe(403);
+    noWrites();
+  });
+
+  test("Hides another org's request behind a 404", async () => {
+    await app.ready();
+    makeLeadOf("S01");
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(404);
+    noWrites();
+  });
+
+  test("Returns 404 for a request that does not exist", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    ddbMock.on(QueryCommand).resolves({ Items: [] });
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(404);
+    noWrites();
+  });
+
+  test("Returns 404 if the row is gone by the time it is read", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    ddbMock.on(GetItemCommand).resolves({});
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(404);
+    noWrites();
+  });
+
+  test("Diffs against the row itself, not the possibly stale index", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    ddbMock
+      .on(QueryCommand, { IndexName: "RequestIdIndex" })
+      .resolves({ Items: [storedRow({ title: "Old title" })] });
+    ddbMock
+      .on(GetItemCommand)
+      .resolves({ Item: storedRow({ title: "Hackathon pizza and drinks" }) });
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(200);
+    const diff = JSON.parse(unmarshall(sentItems()[1].Put!.Item!).diff);
+    expect(Object.keys(diff)).toEqual(["requestedAmountCents"]);
+  });
+
+  test("Requires a reason", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, { title: "A new title" });
+    expect(response.statusCode).toBe(400);
+    noWrites();
+  });
+
+  test("Rejects a reason over 500 characters", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, {
+      title: "A new title",
+      reason: "x".repeat(501),
+    });
+    expect(response.statusCode).toBe(400);
+    noWrites();
+  });
+
+  test("Only writes while the request is still editable and unchanged since it was read", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    await patchAs(LEAD, editBody);
+    const update = sentItems()[0].Update!;
+    expect(update.ConditionExpression).toBe(
+      "attribute_exists(requestId) AND #currentStatus IN (:editable0, :editable1) AND #updatedAt = :readUpdatedAt",
+    );
+    const values = unmarshall(update.ExpressionAttributeValues!);
+    expect([values[":editable0"], values[":editable1"]]).toEqual([
+      FundingRequestStatus.SUBMITTED,
+      FundingRequestStatus.NEEDS_UPDATE,
+    ]);
+    expect(values[":readUpdatedAt"]).toBe("2026-10-20T12:00:00.000Z");
+  });
+
+  test("Requires at least one field to change", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, { reason: "No fields given." });
+    expect(response.statusCode).toBe(400);
+    noWrites();
+  });
+
+  test("Rejects an edit that changes nothing", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, {
+      title: "Hackathon pizza",
+      requestedAmountCents: 45000,
+      reason: "Same values as before.",
+    });
+    expect(response.statusCode).toBe(400);
+    noWrites();
+  });
+
+  test("Rejects invalid field values", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, {
+      requestedAmountCents: -5,
+      reason: "Negative amount.",
+    });
+    expect(response.statusCode).toBe(400);
+    noWrites();
+  });
+
+  test.each([
+    FundingRequestStatus.APPROVED,
+    FundingRequestStatus.DENIED,
+    FundingRequestStatus.PAID,
+  ])("Rejects editing a request that is %s", async (status) => {
+    await app.ready();
+    makeLeadOf("C01");
+    mockStoredRow({ currentStatus: status });
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(409);
+    noWrites();
+  });
+
+  test("Edits a submitted request and records the diff", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+
+    const response = await patchAs(LEAD, editBody);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toEqual({ id: "req-1" });
+
+    const items = sentItems();
+    expect(items.length).toBe(3);
+
+    const update = items[0].Update!;
+    expect(update.TableName).toBe(genericConfig.FundingRequestsTableName);
+    expect(unmarshall(update.Key!)).toEqual({
+      semesterId: "fa26",
+      "orgId#requestId": "C01#req-1",
+    });
+    const values = unmarshall(update.ExpressionAttributeValues!);
+    expect(Object.values(values)).toEqual(
+      expect.arrayContaining(["Hackathon pizza and drinks", 52000]),
+    );
+    expect(update.UpdateExpression).not.toContain("#currentStatus =");
+    expect(Object.values(update.ExpressionAttributeNames!)).toEqual(
+      expect.arrayContaining(["title", "requestedAmountCents", "updatedAt"]),
+    );
+    expect(Object.values(update.ExpressionAttributeNames!)).not.toContain(
+      "description",
+    );
+
+    const history = items[1].Put!;
+    expect(history.TableName).toBe(
+      genericConfig.FundingRequestsStatusTableName,
+    );
+    const historyRow = unmarshall(history.Item!);
+    expect(historyRow).toMatchObject({
+      requestId: "req-1",
+      semesterId: "fa26",
+      status: "edited",
+      createdBy: LEAD,
+      notes: "Added drinks to the order.",
+    });
+    expect(historyRow.expiresAt).toBe(1900000000);
+    expect(historyRow["createdAt#status"]).toMatch(/#edited$/);
+    expect(JSON.parse(historyRow.diff)).toEqual({
+      title: { old: "Hackathon pizza", new: "Hackathon pizza and drinks" },
+      requestedAmountCents: { old: 45000, new: 52000 },
+    });
+  });
+
+  test("Only writes the fields that actually changed", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, {
+      title: "Hackathon pizza",
+      description: "Pizza and drinks for 80 attendees at the hackathon.",
+      reason: "More people signed up.",
+    });
+    expect(response.statusCode).toBe(200);
+    const items = sentItems();
+    expect(
+      Object.values(items[0].Update!.ExpressionAttributeNames!),
+    ).not.toContain("title");
+    const diff = JSON.parse(unmarshall(items[1].Put!.Item!).diff);
+    expect(Object.keys(diff)).toEqual(["description"]);
+  });
+
+  test("Ignores fields that can't be edited", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    const response = await patchAs(LEAD, {
+      ...editBody,
+      orgId: "S01",
+      currentStatus: "approved",
+      approvedAmountCents: 999999,
+    });
+    expect(response.statusCode).toBe(200);
+    const update = sentItems()[0].Update!;
+    const names = Object.values(update.ExpressionAttributeNames!);
+    expect(names).not.toContain("orgId");
+    expect(names).not.toContain("approvedAmountCents");
+    expect(update.UpdateExpression).not.toContain("#currentStatus =");
+  });
+
+  test("Editing a needs_update request leaves its status alone", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    mockStoredRow({ currentStatus: FundingRequestStatus.NEEDS_UPDATE });
+
+    const response = await patchAs(LEAD, editBody);
+
+    expect(response.statusCode).toBe(200);
+    const items = sentItems();
+    expect(items.length).toBe(3);
+    expect(items[0].Update!.UpdateExpression).not.toContain("#currentStatus =");
+    expect(unmarshall(items[1].Put!.Item!).status).toBe("edited");
+  });
+
+  test("Rejects a view-all user editing an org they don't lead", async () => {
+    await app.ready();
+    makeLeadOf("S01");
+    const response = await patchAs(VIEW_ALL_LEAD, editBody);
+    expect(response.statusCode).toBe(403);
+    noWrites();
+  });
+
+  test("Returns 409 if the status changes while the edit is saving", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    ddbMock.on(TransactWriteItemsCommand).rejects(
+      new TransactionCanceledException({
+        $metadata: {},
+        message: "Transaction cancelled",
+        CancellationReasons: [
+          { Code: "ConditionalCheckFailed" },
+          { Code: "None" },
+        ],
+      }),
+    );
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(409);
+  });
+
+  test("Returns 500 when the database write fails", async () => {
+    await app.ready();
+    makeLeadOf("C01");
+    ddbMock.on(TransactWriteItemsCommand).rejects(new Error("ddb down"));
+    const response = await patchAs(LEAD, editBody);
+    expect(response.statusCode).toBe(500);
   });
 });

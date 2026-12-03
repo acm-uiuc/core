@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Alert, Badge, Loader, Text } from "@mantine/core";
 import { IconAlertCircle } from "@tabler/icons-react";
 import { useNavigate } from "react-router-dom";
+import { DEFAULT_TIMEZONE } from "@common/constants";
 import {
   ResponsiveTable,
   Column,
@@ -128,7 +129,10 @@ const ExistingFundingRequests: React.FC<ExistingFundingRequestsProps> = ({
     {
       key: "createdAt",
       label: "Created",
-      render: (item) => new Date(item.createdAt).toLocaleDateString("en-US"),
+      render: (item) =>
+        new Date(item.createdAt).toLocaleDateString("en-US", {
+          timeZone: DEFAULT_TIMEZONE,
+        }),
       sortable: true,
     },
   ];
