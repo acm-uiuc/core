@@ -1,16 +1,38 @@
-import { FastifyPluginAsync } from "fastify";
+import { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
 import { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
 import * as z from "zod/v4";
 import rateLimiter from "api/plugins/rateLimiter.js";
 import { withRoles, withTags } from "api/components/index.js";
-import { NotImplementedError } from "common/errors/index.js";
+import {
+  BaseError,
+  DatabaseInsertError,
+  InternalServerError,
+  NotImplementedError,
+  UnauthorizedError,
+} from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import { assertAuthenticated } from "api/authenticated.js";
+import { TransactWriteItemsCommand } from "@aws-sdk/client-dynamodb";
+import { marshall } from "@aws-sdk/util-dynamodb";
+import { genericConfig, notificationRecipients } from "common/config.js";
+import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
+import { AvailableSQSFunctions, SQSPayload } from "common/types/sqsMessage.js";
+import { OrganizationId, Organizations } from "@acm-uiuc/js-shared";
+import { buildAuditLogTransactPut } from "api/functions/auditLog.js";
+import { Modules } from "common/modules.js";
 import {
+  FUNDING_REQUEST_RETENTION_DAYS,
+  FUNDING_REQUEST_RETENTION_DAYS_QA,
+} from "common/constants.js";
+import {
+  formatCentsAsUsd,
+  fundingRequestCreateSchema,
   fundingRequestDetail,
   fundingRequestHistoryResponse,
   fundingRequestListQuery,
   fundingRequestListResponse,
+  fundingRequestPostResponse,
+  FundingRequestStatus,
 } from "common/types/fundingRequest.js";
 import {
   getAccessibleFundingRequest,
@@ -18,6 +40,7 @@ import {
   getFundingRequestScope,
   listFundingRequests,
 } from "api/functions/fundingRequests.js";
+import { getUserOrgRoles } from "api/functions/organizations.js";
 
 // TODO: the remaining endpoints still use [] (any authenticated user) until
 // they are implemented with their own roles.
@@ -28,6 +51,34 @@ const requestIdParams = z.object({
     example: "6667e095-8b04-4877-b361-f636f459ba42",
   }),
 });
+
+async function assertCanManageFundingRequest({
+  fastify,
+  request,
+  orgId,
+}: {
+  fastify: FastifyInstance;
+  request: FastifyRequest;
+  orgId: OrganizationId;
+}): Promise<void> {
+  if (!request.username) {
+    throw new UnauthorizedError({ message: "User is not authenticated." });
+  }
+  const userOrgRoles = await getUserOrgRoles({
+    username: request.username,
+    dynamoClient: fastify.dynamoClient,
+    logger: request.log,
+  });
+  const leadsOrg = userOrgRoles.some(
+    (x) => x.org === orgId && x.role === "LEAD",
+  );
+  if (!leadsOrg) {
+    throw new UnauthorizedError({
+      message:
+        "User is not authorized to manage funding requests for this organization.",
+    });
+  }
+}
 
 const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
   await fastify.register(rateLimiter, {
@@ -40,16 +91,143 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     "",
     {
       schema: withRoles(
-        [],
+        [AppRoles.AT_LEAST_ONE_ORG_MANAGER],
         withTags(["Funding Requests"], {
           summary: "Create a new funding request.",
+          body: fundingRequestCreateSchema,
+          response: {
+            201: {
+              description: "The funding request was created.",
+              content: {
+                "application/json": {
+                  schema: fundingRequestPostResponse,
+                },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const { orgId, semesterId, title, description, requestedAmountCents } =
+        request.body;
+      await assertCanManageFundingRequest({ fastify, request, orgId });
+
+      const requestId = request.id;
+      const createdAt = new Date().toISOString();
+      const expiresAt =
+        Math.floor(Date.now() / 1000) +
+        86400 *
+          (fastify.runEnvironment === "prod"
+            ? FUNDING_REQUEST_RETENTION_DAYS
+            : FUNDING_REQUEST_RETENTION_DAYS_QA);
+      const mainRow = {
+        semesterId,
+        "orgId#requestId": `${orgId}#${requestId}`,
+        requestId,
+        orgId,
+        title,
+        description,
+        requestedAmountCents,
+        currentStatus: FundingRequestStatus.SUBMITTED,
+        createdBy: request.username,
+        createdAt,
+        updatedAt: createdAt,
+        expiresAt,
+      };
+      const historyRow = {
+        requestId,
+        "createdAt#status": `${createdAt}#${FundingRequestStatus.SUBMITTED}`,
+        status: FundingRequestStatus.SUBMITTED,
+        semesterId,
+        createdBy: request.username,
+        notes: "Request submitted.",
+        expiresAt,
+      };
+      const logStatement = buildAuditLogTransactPut({
+        entry: {
+          module: Modules.FUNDING_REQUESTS,
+          actor: request.username,
+          target: `${semesterId}/${requestId}`,
+          requestId: request.id,
+          message: `Created funding request "${title}".`,
+        },
+      });
+
+      try {
+        await fastify.dynamoClient.send(
+          new TransactWriteItemsCommand({
+            TransactItems: [
+              {
+                Put: {
+                  TableName: genericConfig.FundingRequestsTableName,
+                  Item: marshall(mainRow, { removeUndefinedValues: true }),
+                  ConditionExpression: "attribute_not_exists(requestId)",
+                },
+              },
+              {
+                Put: {
+                  TableName: genericConfig.FundingRequestsStatusTableName,
+                  Item: marshall(historyRow, { removeUndefinedValues: true }),
+                },
+              },
+              ...(logStatement ? [logStatement] : []),
+            ],
+          }),
+        );
+      } catch (e) {
+        if (e instanceof BaseError) {
+          throw e;
+        }
+        request.log.error(e);
+        throw new DatabaseInsertError({
+          message: "Could not save funding request.",
+        });
+      }
+
+      reply.status(201).send({
+        id: requestId,
+        status: FundingRequestStatus.SUBMITTED,
+      });
+      const sqsPayload: SQSPayload<AvailableSQSFunctions.EmailNotifications> = {
+        function: AvailableSQSFunctions.EmailNotifications,
+        metadata: {
+          initiator: request.username,
+          reqId: request.id,
+        },
+        payload: {
+          to: [notificationRecipients[fastify.runEnvironment].Treasurer],
+          subject: "New Funding Request",
+          content: `A new funding request "${title}" for ${formatCentsAsUsd(requestedAmountCents)} has been submitted by ${Organizations[orgId].name}. Please visit the management portal for more details.`,
+          callToActionButton: {
+            name: "View Funding Request",
+            url: `${fastify.environmentConfig.UserFacingUrl}/fundingRequests/${requestId}`,
+          },
+        },
+      };
+      if (!fastify.sqsClient) {
+        fastify.sqsClient = new SQSClient({
+          region: genericConfig.AwsRegion,
+        });
+      }
+      const result = await fastify.sqsClient.send(
+        new SendMessageCommand({
+          QueueUrl: fastify.environmentConfig.SqsQueueUrl,
+          MessageBody: JSON.stringify(sqsPayload),
+          MessageGroupId: "fundingRequestNotification",
+        }),
+      );
+      if (!result.MessageId) {
+        request.log.error(result);
+        throw new InternalServerError({
+          message: "Could not add funding request email to queue.",
+        });
+      }
+      request.log.info(
+        `Queued funding request email to SQS with message ID ${result.MessageId}`,
+      );
+    }),
   );
 
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
@@ -144,8 +322,8 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     },
   );
 
-  // PATCH /fundingRequests/:requestId/status — update status (treasurer)
-  fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().patch(
+  // POST /fundingRequests/:requestId/status — update status (treasurer)
+  fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
     "/:requestId/status",
     {
       schema: withRoles(
@@ -200,14 +378,14 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // DELETE /fundingRequests/:requestId — delete/cancel a request
-  fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().delete(
-    "/:requestId",
+  // POST /fundingRequests/:requestId/withdraw — withdraw a request
+  fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
+    "/:requestId/withdraw",
     {
       schema: withRoles(
         [],
         withTags(["Funding Requests"], {
-          summary: "Delete or cancel a funding request.",
+          summary: "Withdraw a funding request.",
           params: requestIdParams,
         }),
       ),
