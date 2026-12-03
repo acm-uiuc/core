@@ -31,6 +31,8 @@ type TimestampExtractor = (record: ArchiveRecord) => string | number;
 const ARCHIVE_TIMESTAMP_MAPPER: Record<string, TimestampExtractor> = {
   "infra-core-api-room-requests-status": (record) =>
     (record["createdAt#status"] as string).split("#")[0],
+  "infra-core-api-funding-requests-status": (record) =>
+    (record["createdAt#status"] as string).split("#")[0],
   "infra-core-api-events": (record) => record.createdAt as string,
   "infra-core-api-audit-log": (record) => (record.createdAt as number) * 1000, // Convert Unix seconds to milliseconds
 };

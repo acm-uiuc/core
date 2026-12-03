@@ -50,9 +50,11 @@ const mockSuccess = () =>
     data: url.endsWith("/history") ? historyData : requestData,
   }));
 
-const renderPage = () =>
+const renderPage = (state?: { justCreated: boolean }) =>
   render(
-    <MemoryRouter initialEntries={["/fundingRequests/req-1"]}>
+    <MemoryRouter
+      initialEntries={[{ pathname: "/fundingRequests/req-1", state }]}
+    >
       <MantineProvider
         withGlobalClasses
         withCssVariables
@@ -93,6 +95,19 @@ describe("ViewFundingRequestPage", () => {
     expect(
       await screen.findByText("Funding request not found"),
     ).toBeInTheDocument();
+    expect(mockGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries once when a just-created request isn't found yet", async () => {
+    mockSuccess();
+    mockGet
+      .mockRejectedValueOnce(httpError(404))
+      .mockRejectedValueOnce(httpError(404));
+    renderPage({ justCreated: true });
+    expect(
+      await screen.findByText("Workshop pizza", {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Funding request not found")).toBeNull();
   });
 
   it("shows an error for other failures", async () => {
