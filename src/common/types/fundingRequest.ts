@@ -1,5 +1,5 @@
 import * as z from "zod/v4";
-import { illinoisSemesterId, OrgUniqueId } from "./generic.js";
+import { illinoisSemesterId, OrgUniqueId, requestEditDiff } from "./generic.js";
 
 export enum FundingRequestStatus {
   SUBMITTED = "submitted",
@@ -7,6 +7,7 @@ export enum FundingRequestStatus {
   APPROVED = "approved",
   DENIED = "denied",
   PAID = "paid",
+  EDITED = "edited",
 }
 
 export const fundingRequestListQuery = z.object({
@@ -32,6 +33,32 @@ export type FundingRequestListResponse = z.infer<
   typeof fundingRequestListResponse
 >;
 
+export const fundingRequestCreateSchema = z.object({
+  semesterId: illinoisSemesterId,
+  orgId: OrgUniqueId,
+  title: z
+    .string()
+    .min(2, "Title must have at least 2 characters")
+    .max(100, "Title cannot exceed 100 characters"),
+  description: z
+    .string()
+    .min(10, "Description must have at least 10 characters")
+    .max(2000, "Description cannot exceed 2000 characters"),
+  requestedAmountCents: z
+    .number()
+    .int("Amount must be a whole number of cents")
+    .positive("Amount must be greater than $0"),
+});
+export type FundingRequestCreate = z.infer<typeof fundingRequestCreateSchema>;
+
+export const fundingRequestPostResponse = z.object({
+  id: z.string().min(1),
+  status: z.literal(FundingRequestStatus.SUBMITTED),
+});
+export type FundingRequestPostResponse = z.infer<
+  typeof fundingRequestPostResponse
+>;
+
 export const formatFundingRequestStatus = (status: FundingRequestStatus) => {
   const text = status.replaceAll("_", " ");
   return text.charAt(0).toUpperCase() + text.slice(1);
@@ -41,6 +68,25 @@ export const formatCentsAsUsd = (cents: number) =>
   new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
     cents / 100,
   );
+
+export const editableFundingRequestStatuses = [
+  FundingRequestStatus.SUBMITTED,
+  FundingRequestStatus.NEEDS_UPDATE,
+] as const;
+
+export const isEditableFundingRequestStatus = (
+  status: FundingRequestStatus | undefined,
+): boolean =>
+  !!status &&
+  (editableFundingRequestStatuses as readonly string[]).includes(status);
+
+export const fundingRequestEditSchema = fundingRequestCreateSchema
+  .omit({ semesterId: true, orgId: true })
+  .partial()
+  .extend({
+    reason: z.string().min(1, "Please provide a reason for the edit").max(500),
+  });
+export type FundingRequestEdit = z.infer<typeof fundingRequestEditSchema>;
 
 export const fundingRequestDetail = fundingRequestListItem.extend({
   description: z.string().optional(),
@@ -54,6 +100,7 @@ export const fundingRequestHistoryEntry = z.object({
   createdBy: z.string(),
   notes: z.string().optional(),
   amountCents: z.number().int().nonnegative().optional(),
+  diff: requestEditDiff.optional(),
 });
 export const fundingRequestHistoryResponse = z.array(
   fundingRequestHistoryEntry,

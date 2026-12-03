@@ -127,10 +127,12 @@ module "archival" {
   RunEnvironment   = "dev"
   BucketPrefix     = local.primary_bucket_prefix
   LogRetentionDays = var.LogRetentionDays
-  MonitorTables    = ["${var.ProjectId}-audit-log", "${var.ProjectId}-events", "${var.ProjectId}-room-requests"]
+  MonitorTables    = ["${var.ProjectId}-audit-log", "${var.ProjectId}-events", "${var.ProjectId}-room-requests", "${var.ProjectId}-funding-requests", "${var.ProjectId}-funding-requests-status"]
   TableDeletionDays = tomap({
     "${var.ProjectId}-audit-log" : 1460,
     "${var.ProjectId}-room-requests" : 730
+    "${var.ProjectId}-funding-requests" : 730
+    "${var.ProjectId}-funding-requests-status" : 730
     # events are held forever as a cool historical archive - if no one reads them it shouldn't cost us much.
   })
 }

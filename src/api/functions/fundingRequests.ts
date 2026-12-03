@@ -1,9 +1,11 @@
 import {
   type DynamoDBClient,
+  GetItemCommand,
   QueryCommand,
   type QueryCommandInput,
+  type TransactWriteItem,
 } from "@aws-sdk/client-dynamodb";
-import { unmarshall } from "@aws-sdk/util-dynamodb";
+import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { type FastifyBaseLogger } from "fastify";
 import { type OrganizationId } from "@acm-uiuc/js-shared";
 import { genericConfig } from "common/config.js";
@@ -11,12 +13,15 @@ import { AppRoles } from "common/roles.js";
 import { DatabaseFetchError, NotFoundError } from "common/errors/index.js";
 import { generateProjectionParams } from "common/utils.js";
 import {
+  editableFundingRequestStatuses,
   type FundingRequestDetail,
   type FundingRequestHistoryEntry,
   type FundingRequestHistoryResponse,
   type FundingRequestListItem,
   type FundingRequestListResponse,
+  FundingRequestStatus,
 } from "common/types/fundingRequest.js";
+import { type RequestEditDiff } from "common/types/generic.js";
 import { getUserOrgRoles } from "./organizations.js";
 
 export type FundingRequestScope = "all" | OrganizationId[];
@@ -132,7 +137,7 @@ export const canViewFundingRequest = (
 const toDetail = ({
   currentStatus,
   ...rest
-}: Record<string, unknown>): FundingRequestDetail =>
+}: FundingRequestRow): FundingRequestDetail =>
   ({
     requestId: rest.requestId,
     semesterId: rest.semesterId,
@@ -147,21 +152,39 @@ const toDetail = ({
     updatedAt: rest.updatedAt,
   }) as FundingRequestDetail;
 
-export async function getAccessibleFundingRequest({
-  requestId,
-  username,
-  userRoles,
-  dynamoClient,
-  logger,
-  url,
-}: {
+export type FundingRequestRow = {
+  semesterId: string;
+  "orgId#requestId": string;
+  requestId: string;
+  orgId: OrganizationId;
+  title: string;
+  description: string;
+  requestedAmountCents: number;
+  approvedAmountCents?: number;
+  currentStatus: FundingRequestStatus;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+  expiresAt: number;
+};
+
+type AccessibleFundingRequestArgs = {
   requestId: string;
   username: string;
   userRoles: Set<AppRoles> | undefined;
   dynamoClient: DynamoDBClient;
   logger: FastifyBaseLogger;
   url: string;
-}): Promise<FundingRequestDetail> {
+};
+
+export async function getAccessibleFundingRequestRow({
+  requestId,
+  username,
+  userRoles,
+  dynamoClient,
+  logger,
+  url,
+}: AccessibleFundingRequestArgs): Promise<FundingRequestRow> {
   const response = await dynamoClient.send(
     new QueryCommand({
       TableName: genericConfig.FundingRequestsTableName,
@@ -178,17 +201,33 @@ export async function getAccessibleFundingRequest({
   if (response.Items.length === 0) {
     throw new NotFoundError({ endpointName: url });
   }
-  const item = unmarshall(response.Items[0]);
-  const scope = await getFundingRequestScope({
-    username,
-    userRoles,
-    dynamoClient,
-    logger,
-  });
+  const { semesterId, "orgId#requestId": sortKey } = unmarshall(
+    response.Items[0],
+  );
+  const [row, scope] = await Promise.all([
+    dynamoClient.send(
+      new GetItemCommand({
+        TableName: genericConfig.FundingRequestsTableName,
+        Key: marshall({ semesterId, "orgId#requestId": sortKey }),
+        ConsistentRead: true,
+      }),
+    ),
+    getFundingRequestScope({ username, userRoles, dynamoClient, logger }),
+  ]);
+  if (!row.Item) {
+    throw new NotFoundError({ endpointName: url });
+  }
+  const item = unmarshall(row.Item) as FundingRequestRow;
   if (!canViewFundingRequest(scope, String(item.orgId))) {
     throw new NotFoundError({ endpointName: url });
   }
-  return toDetail(item);
+  return item;
+}
+
+export async function getAccessibleFundingRequest(
+  args: AccessibleFundingRequestArgs,
+): Promise<FundingRequestDetail> {
+  return toDetail(await getAccessibleFundingRequestRow(args));
 }
 
 export async function getFundingRequestHistory({
@@ -212,6 +251,105 @@ export async function getFundingRequestHistory({
       createdBy: item.createdBy,
       notes: item.notes,
       amountCents: item.amountCents,
+      diff: parseDiff(item.diff),
     } as FundingRequestHistoryEntry;
   });
+}
+
+const parseDiff = (diff: unknown): RequestEditDiff | undefined => {
+  if (typeof diff !== "string") {
+    return undefined;
+  }
+  try {
+    return JSON.parse(diff);
+  } catch {
+    return undefined;
+  }
+};
+
+export function diffFundingRequest(
+  existing: FundingRequestRow,
+  updates: Record<string, unknown>,
+): RequestEditDiff {
+  const existingRecord = existing as unknown as Record<string, unknown>;
+  const diff: RequestEditDiff = {};
+  for (const [key, value] of Object.entries(updates)) {
+    if (value === undefined) {
+      continue;
+    }
+    const oldValue = existingRecord[key];
+    if (JSON.stringify(oldValue ?? null) !== JSON.stringify(value)) {
+      diff[key] = { old: oldValue ?? null, new: value };
+    }
+  }
+  return diff;
+}
+
+export function buildFundingRequestEditItems({
+  existing,
+  diff,
+  reason,
+  editedBy,
+  now,
+}: {
+  existing: FundingRequestRow;
+  diff: RequestEditDiff;
+  reason: string;
+  editedBy: string;
+  now: string;
+}): TransactWriteItem[] {
+  const names: Record<string, string> = {
+    "#currentStatus": "currentStatus",
+    "#updatedAt": "updatedAt",
+  };
+  const values: Record<string, unknown> = {
+    ":updatedAt": now,
+    ":readUpdatedAt": existing.updatedAt,
+  };
+  const setParts = ["#updatedAt = :updatedAt"];
+  Object.entries(diff).forEach(([field, change], i) => {
+    names[`#u${i}`] = field;
+    values[`:u${i}`] = change.new;
+    setParts.push(`#u${i} = :u${i}`);
+  });
+  editableFundingRequestStatuses.forEach((status, i) => {
+    values[`:editable${i}`] = status;
+  });
+  const editableList = editableFundingRequestStatuses
+    .map((_, i) => `:editable${i}`)
+    .join(", ");
+
+  return [
+    {
+      Update: {
+        TableName: genericConfig.FundingRequestsTableName,
+        Key: marshall({
+          semesterId: existing.semesterId,
+          "orgId#requestId": existing["orgId#requestId"],
+        }),
+        UpdateExpression: `SET ${setParts.join(", ")}`,
+        ConditionExpression: `attribute_exists(requestId) AND #currentStatus IN (${editableList}) AND #updatedAt = :readUpdatedAt`,
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: marshall(values),
+      },
+    },
+    {
+      Put: {
+        TableName: genericConfig.FundingRequestsStatusTableName,
+        Item: marshall(
+          {
+            requestId: existing.requestId,
+            semesterId: existing.semesterId,
+            "createdAt#status": `${now}#${FundingRequestStatus.EDITED}`,
+            status: FundingRequestStatus.EDITED,
+            createdBy: editedBy,
+            notes: reason,
+            diff: JSON.stringify(diff),
+            expiresAt: existing.expiresAt,
+          },
+          { removeUndefinedValues: true },
+        ),
+      },
+    },
+  ];
 }
