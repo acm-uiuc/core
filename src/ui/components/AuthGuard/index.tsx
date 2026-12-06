@@ -148,12 +148,9 @@ export const AuthGuard: React.FC<
 
   useEffect(() => {
     async function getAuth() {
-      if (!authCheckRoute) {
+      if (!authCheckRoute || validRoles.length === 0) {
         setIsAuthenticated(true);
-        return;
-      }
-      if (validRoles.length === 0) {
-        setIsAuthenticated(true);
+        setIsLoading(false);
         return;
       }
       const cachedData = await getCachedResponse(service, authCheckRoute);
