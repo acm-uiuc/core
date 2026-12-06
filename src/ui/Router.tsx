@@ -34,6 +34,9 @@ import { ViewStoreItemsPage } from "./pages/store/ViewStoreItems.page";
 import { ViewStorePurchasesPage } from "./pages/store/ViewStorePurchases.page";
 import { ManageRsvpConfigFormPage } from "./pages/rsvps/ManageRsvpConfig.page";
 import { ScanRsvpCheckInPage } from "./pages/rsvps/ScanRsvpCheckIn.page";
+import { FundingVoteListPage } from "./pages/fundingVote/FundingVoteList.page";
+import { FundingVoteDetailPage } from "./pages/fundingVote/FundingVoteDetail.page";
+import { FundingVoteManagePage } from "./pages/fundingVote/FundingVoteManage.page";
 
 const ProfileRedirect: React.FC = () => {
   const location = useLocation();
@@ -244,6 +247,18 @@ const authenticatedRouter = createBrowserRouter([
       {
         path: "/fundingRequests/:requestId",
         element: <ViewFundingRequestPage />,
+      },
+      {
+        path: "/fundingVote",
+        element: <FundingVoteListPage />,
+      },
+      {
+        path: "/fundingVote/manage",
+        element: <FundingVoteManagePage />,
+      },
+      {
+        path: "/fundingVote/:voteId",
+        element: <FundingVoteDetailPage />,
       },
       {
         path: "/logs",

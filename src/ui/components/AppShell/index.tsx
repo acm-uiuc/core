@@ -5,6 +5,7 @@ import {
   Group,
   LoadingOverlay,
   NavLink,
+  ScrollArea,
   Skeleton,
   Text,
   useMantineColorScheme,
@@ -25,6 +26,8 @@ import {
   IconQrcode,
   IconShoppingBag,
   IconMailBolt,
+  IconChecklist,
+  IconGavel,
 } from "@tabler/icons-react";
 import { ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
@@ -35,6 +38,7 @@ import { AuthenticatedProfileDropdown } from "../ProfileDropdown/index.js";
 import { getCurrentRevision } from "@ui/util/revision.js";
 import { AppRoles } from "@common/roles.js";
 import { AuthGuard } from "../AuthGuard/index.js";
+import { fundingVoteManagerRoles } from "@ui/pages/fundingVote/config.js";
 
 export interface AcmAppShellProps {
   children: ReactNode;
@@ -129,6 +133,13 @@ export const navItems = [
     description: null,
     validRoles: [AppRoles.ALL_ORG_MANAGER, AppRoles.AT_LEAST_ONE_ORG_MANAGER],
   },
+  {
+    link: "/fundingVote/manage",
+    name: "Manage Funding Votes",
+    icon: IconGavel,
+    description: null,
+    validRoles: fundingVoteManagerRoles,
+  },
 ];
 
 export const extLinks = [
@@ -143,6 +154,14 @@ export const extLinks = [
     name: "Pizza Request Form",
     icon: IconPizza,
     description: null,
+  },
+  {
+    link: "/fundingVote",
+    name: "Funding Votes",
+    icon: IconChecklist,
+    description: null,
+    // Any logged-in user; the page decides who can vote.
+    validRoles: [],
   },
 ];
 
@@ -264,7 +283,7 @@ const AcmAppShell: React.FC<AcmAppShellProps> = ({
       </AppShell.Header>
       {showSidebar && (
         <AppShell.Navbar p="sm">
-          <AppShell.Section grow>
+          <AppShell.Section grow component={ScrollArea}>
             <SidebarNavItems
               items={navItems}
               visible={showSidebar}
