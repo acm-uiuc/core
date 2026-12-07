@@ -1,5 +1,5 @@
 import * as z from "zod/v4";
-import { illinoisSemesterId, OrgUniqueId } from "./generic.js";
+import { illinoisSemesterId, OrgUniqueId, requestEditDiff } from "./generic.js";
 // Re-exported so existing imports keep working; the helpers now live in common/semesters.ts.
 export { getPreviousSemesters, getSemesters } from "../semesters.js";
 export const validMimeTypes = [
@@ -83,12 +83,6 @@ export const roomRequestStatusUpdateRequest = z.object({
   notes: z.string().min(1).max(1000),
 });
 
-export const roomRequestEditDiff = z.record(
-  z.string(),
-  z.object({ old: z.unknown(), new: z.unknown() }),
-);
-export type RoomRequestEditDiff = z.infer<typeof roomRequestEditDiff>;
-
 export const roomRequestStatusUpdate = z.object({
   status: z.enum(RoomRequestStatus),
   attachmentInfo: z.optional(roomRequestStatusAttachmentInfo),
@@ -96,7 +90,7 @@ export const roomRequestStatusUpdate = z.object({
   createdAt: z.iso.datetime(),
   createdBy: z.email(),
   attachmentFilename: z.optional(z.string()),
-  diff: z.optional(roomRequestEditDiff),
+  diff: z.optional(requestEditDiff),
 });
 
 export const roomRequestPostResponse = z.object({

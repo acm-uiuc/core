@@ -1,5 +1,6 @@
 import React from "react";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { MantineProvider } from "@mantine/core";
 import { vi } from "vitest";
@@ -9,11 +10,58 @@ import { ViewFundingRequestPage } from "./ViewFundingRequest.page";
 import { FundingRequestStatus } from "@common/types/fundingRequest";
 
 const mockGet = vi.fn();
+const mockPatch = vi.fn();
 vi.mock("@ui/util/api", () => ({
-  useApi: () => ({ get: mockGet }),
+  useApi: () => ({ get: mockGet, patch: mockPatch }),
 }));
-vi.mock("@ui/components/AuthGuard", () => ({
-  AuthGuard: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+
+const auth = vi.hoisted(() => ({
+  orgRolesFromLogin: [] as { org: string; role: string }[],
+  cache: null as { org: string; role: string }[] | null,
+}));
+vi.mock("@ui/components/AuthGuard", async () => {
+  const { useEffect, useState } = await import("react");
+  return {
+    AuthGuard: ({ children }: { children: React.ReactNode }) => {
+      const [ready, setReady] = useState(false);
+      useEffect(() => {
+        const timer = setTimeout(() => {
+          auth.cache = auth.orgRolesFromLogin;
+          setReady(true);
+        }, 50);
+        return () => clearTimeout(timer);
+      }, []);
+      return ready ? <>{children}</> : null;
+    },
+    getUserRoles: vi.fn().mockResolvedValue([]),
+    getCoreOrgRoles: vi.fn(async () => auth.cache),
+  };
+});
+
+vi.mock("@ui/components/ManageableOrgsSelector", () => ({
+  ManageableOrgsSelector: ({ label, value }: any) => (
+    <div>
+      {label}: {value}
+    </div>
+  ),
+}));
+
+vi.mock("@mantine/core", async () => {
+  const actual = await vi.importActual("@mantine/core");
+  return {
+    ...actual,
+    Modal: ({ children, opened, title }: any) =>
+      opened ? (
+        <div role="dialog">
+          <h2>{title}</h2>
+          <div>{children}</div>
+        </div>
+      ) : null,
+  };
+});
+
+vi.mock("@mantine/notifications", () => ({
+  notifications: { show: vi.fn() },
 }));
 
 const requestData = {
@@ -50,9 +98,11 @@ const mockSuccess = () =>
     data: url.endsWith("/history") ? historyData : requestData,
   }));
 
-const renderPage = () =>
+const renderPage = (state?: { justCreated: boolean }) =>
   render(
-    <MemoryRouter initialEntries={["/fundingRequests/req-1"]}>
+    <MemoryRouter
+      initialEntries={[{ pathname: "/fundingRequests/req-1", state }]}
+    >
       <MantineProvider
         withGlobalClasses
         withCssVariables
@@ -73,6 +123,8 @@ const renderPage = () =>
 describe("ViewFundingRequestPage", () => {
   beforeEach(() => {
     mockGet.mockReset();
+    auth.orgRolesFromLogin = [];
+    auth.cache = null;
   });
 
   it("loads the request and its history using the ID from the URL", async () => {
@@ -93,6 +145,19 @@ describe("ViewFundingRequestPage", () => {
     expect(
       await screen.findByText("Funding request not found"),
     ).toBeInTheDocument();
+    expect(mockGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries once when a just-created request isn't found yet", async () => {
+    mockSuccess();
+    mockGet
+      .mockRejectedValueOnce(httpError(404))
+      .mockRejectedValueOnce(httpError(404));
+    renderPage({ justCreated: true });
+    expect(
+      await screen.findByText("Workshop pizza", {}, { timeout: 3000 }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Funding request not found")).toBeNull();
   });
 
   it("shows an error for other failures", async () => {
@@ -108,9 +173,129 @@ describe("ViewFundingRequestPage", () => {
   it("has a link back to the list", async () => {
     mockSuccess();
     renderPage();
-    await waitFor(() => expect(mockGet).toHaveBeenCalled());
     expect(
-      screen.getByRole("link", { name: /All funding requests/ }),
+      await screen.findByRole("link", { name: /All funding requests/ }),
     ).toHaveAttribute("href", "/fundingRequests");
+  });
+});
+
+describe("ViewFundingRequestPage editing", () => {
+  const editHistory = [
+    ...historyData,
+    {
+      status: FundingRequestStatus.EDITED,
+      createdAt: "2026-11-02T15:00:00.000Z",
+      createdBy: "lead@illinois.edu",
+      notes: "Fixed the amount.",
+      diff: { requestedAmountCents: { old: 10000, new: 12550 } },
+    },
+  ];
+
+  const mockData = (overrides: Record<string, unknown> = {}) =>
+    mockGet.mockImplementation(async (url: string) => ({
+      data: url.endsWith("/history")
+        ? editHistory
+        : { ...requestData, ...overrides },
+    }));
+
+  const leadOf = (org: string) => {
+    auth.orgRolesFromLogin = [{ org, role: "LEAD" }];
+  };
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockPatch.mockReset();
+    auth.orgRolesFromLogin = [];
+    auth.cache = null;
+    mockData();
+  });
+
+  it("lets a lead of the org edit an open request", async () => {
+    leadOf("C01");
+    renderPage();
+    expect(await screen.findByText("This request is editable")).toBeVisible();
+    expect(screen.getByDisplayValue("Workshop pizza")).toBeVisible();
+    expect(screen.getByLabelText(/Reason for edit/)).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeVisible();
+  });
+
+  it("is read-only for someone who doesn't lead the org", async () => {
+    leadOf("S01");
+    renderPage();
+    expect(await screen.findByText("Pizza for our workshop.")).toBeVisible();
+    expect(screen.queryByText("This request is editable")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  });
+
+  it("is read-only once the request is approved", async () => {
+    leadOf("C01");
+    mockData({
+      status: FundingRequestStatus.APPROVED,
+      approvedAmountCents: 10000,
+    });
+    renderPage();
+    expect(await screen.findByText("$100.00")).toBeVisible();
+    expect(screen.queryByText("This request is editable")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull();
+  });
+
+  it("saves only what changed, with the reason, and reloads the request", async () => {
+    leadOf("C01");
+    mockPatch.mockResolvedValue({ data: { id: "req-1" } });
+    renderPage();
+    const title = await screen.findByDisplayValue("Workshop pizza");
+    await userEvent.type(title, " and drinks");
+    await userEvent.type(
+      screen.getByLabelText(/Reason for edit/),
+      "Added drinks.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() =>
+      expect(mockPatch).toHaveBeenCalledWith("/api/v1/fundingRequests/req-1", {
+        title: "Workshop pizza and drinks",
+        reason: "Added drinks.",
+      }),
+    );
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(4));
+  });
+
+  it("can't save until something changes", async () => {
+    leadOf("C01");
+    renderPage();
+    expect(
+      await screen.findByRole("button", { name: "Save changes" }),
+    ).toBeDisabled();
+  });
+
+  it("keeps the request on screen if the reload after saving fails", async () => {
+    leadOf("C01");
+    mockPatch.mockResolvedValue({ data: { id: "req-1" } });
+    renderPage();
+    const title = await screen.findByDisplayValue("Workshop pizza");
+    mockGet.mockRejectedValue(httpError(500));
+    await userEvent.type(title, " and drinks");
+    await userEvent.type(
+      screen.getByLabelText(/Reason for edit/),
+      "Added drinks.",
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(4));
+    expect(
+      screen.queryByText(/Could not load this funding request/),
+    ).toBeNull();
+    expect(screen.getByText("This request is editable")).toBeVisible();
+  });
+
+  it("shows the old and new values of an edit", async () => {
+    renderPage();
+    expect(await screen.findByText("Edited")).toBeVisible();
+    expect(screen.getByText("Fixed the amount.")).toBeVisible();
+    await userEvent.click(screen.getByText("More details"));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog).toHaveTextContent("Edit details");
+    expect(dialog).toHaveTextContent("$100.00");
+    expect(dialog).toHaveTextContent("$125.50");
   });
 });

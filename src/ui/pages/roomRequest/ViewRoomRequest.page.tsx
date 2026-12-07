@@ -11,13 +11,10 @@ import {
   Button,
   Loader,
   Group,
-  Modal,
   Stack,
   Alert,
   rem,
 } from "@mantine/core";
-import { useDisclosure } from "@mantine/hooks";
-import ReactDiffViewer, { DiffMethod } from "react-diff-viewer-continued";
 import { Dropzone, FileWithPath } from "@mantine/dropzone";
 import {
   IconUpload,
@@ -55,7 +52,7 @@ import {
   uploadToS3PresignedUrl,
 } from "@ui/util/s3";
 import { RequestHistoryTimeline } from "@ui/components/RequestHistoryTimeline";
-import { formatChicagoTime } from "@ui/components/UrbanaDateTimePicker";
+import { EditDiffDetails } from "@ui/components/EditDiffDetails";
 
 const getCurrentStatus = (data: RoomRequestGetResponse): RoomRequestStatus => {
   if (data.data.currentStatus) {
@@ -77,17 +74,6 @@ export const ViewRoomRequest: React.FC = () => {
   const [downloadingAttachment, setDownloadingAttachment] = useState<
     string | null
   >(null);
-  const [diffModalOpened, diffModalControls] = useDisclosure(false);
-  const [selectedDiff, setSelectedDiff] = useState<Record<
-    string,
-    { old: unknown; new: unknown }
-  > | null>(null);
-  const openDiffModal = (
-    diff: Record<string, { old: unknown; new: unknown }>,
-  ) => {
-    setSelectedDiff(diff);
-    diffModalControls.open();
-  };
   const FIELD_LABELS: Record<string, string> = {
     host: "Host",
     title: "Title",
@@ -116,64 +102,6 @@ export const ViewRoomRequest: React.FC = () => {
     crafting: "Crafting",
     comments: "Comments",
   };
-  const formatDiffValue = (value: unknown): string => {
-    if (value === null || value === undefined || value === "") {
-      return "(not set)";
-    }
-    if (typeof value === "boolean") {
-      return value ? "Yes" : "No";
-    }
-    if (typeof value === "string") {
-      const asDate = new Date(value);
-      if (
-        /^\d{4}-\d{2}-\d{2}T/.test(value) &&
-        !Number.isNaN(asDate.getTime())
-      ) {
-        return formatChicagoTime(Math.floor(asDate.getTime() / 1000)) ?? value;
-      }
-      return value;
-    }
-    if (typeof value === "number") {
-      return String(value);
-    }
-    return JSON.stringify(value);
-  };
-  const wrapText = (text: string, width = 60): string =>
-    text
-      .split("\n")
-      .flatMap((line) => {
-        if (line.length <= width) {
-          return [line];
-        }
-        const words = line.split(" ");
-        const out: string[] = [];
-        let current = "";
-        for (const word of words) {
-          if (current && current.length + word.length + 1 > width) {
-            out.push(current);
-            current = word;
-          } else {
-            current = current ? `${current} ${word}` : word;
-          }
-        }
-        if (current) {
-          out.push(current);
-        }
-        return out;
-      })
-      .join("\n");
-  const buildSnapshotText = (
-    diff: Record<string, { old: unknown; new: unknown }>,
-    side: "old" | "new",
-  ): string =>
-    Object.keys(diff)
-      .sort((a, b) => a.localeCompare(b))
-      .map((key) => {
-        const label = FIELD_LABELS[key] ?? key;
-        const value = formatDiffValue(diff[key][side]);
-        return `${label}:\n${wrapText(value)}`;
-      })
-      .join("\n\n");
 
   const newStatusForm = useForm<{
     status: RoomRequestStatusUpdatePostBody["status"] | null;
@@ -591,21 +519,10 @@ export const ViewRoomRequest: React.FC = () => {
                 extra: (
                   <>
                     {x.status === RoomRequestStatus.EDITED && x.diff && (
-                      <Button
-                        size="xs"
-                        variant="light"
-                        mt={4}
-                        onClick={() =>
-                          openDiffModal(
-                            x.diff as Record<
-                              string,
-                              { old: unknown; new: unknown }
-                            >,
-                          )
-                        }
-                      >
-                        More details
-                      </Button>
+                      <EditDiffDetails
+                        diff={x.diff}
+                        fieldLabels={FIELD_LABELS}
+                      />
                     )}
                     {x.attachmentFilename && (
                       <Button
@@ -643,35 +560,6 @@ export const ViewRoomRequest: React.FC = () => {
           )}
         </Grid.Col>
       </Grid>
-      <Modal
-        opened={diffModalOpened}
-        onClose={diffModalControls.close}
-        title="Edit details"
-        size="xl"
-      >
-        {selectedDiff && Object.keys(selectedDiff).length > 0 ? (
-          <ReactDiffViewer
-            oldValue={buildSnapshotText(selectedDiff, "old")}
-            newValue={buildSnapshotText(selectedDiff, "new")}
-            splitView={false}
-            hideLineNumbers
-            compareMethod={DiffMethod.WORDS}
-            showDiffOnly={false}
-            styles={{
-              contentText: {
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                overflowWrap: "anywhere",
-              },
-              line: {
-                wordBreak: "break-word",
-              },
-            }}
-          />
-        ) : (
-          <Text c="dimmed">No details available.</Text>
-        )}
-      </Modal>
     </AuthGuard>
   );
 };
