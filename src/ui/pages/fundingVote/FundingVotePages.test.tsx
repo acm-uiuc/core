@@ -1,93 +1,101 @@
 import React from "react";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MantineProvider } from "@mantine/core";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { OrganizationId } from "@acm-uiuc/js-shared";
+import { AxiosError } from "axios";
 import { AppRoles } from "@common/roles";
-import { createMockFundingVoteApi } from "./mockApi";
 import { FundingVoteListPage } from "./FundingVoteList.page";
 import { FundingVoteDetailPage, makeProof } from "./FundingVoteDetail.page";
 import { FundingVoteManagePage } from "./FundingVoteManage.page";
-import { eligibleOrgsFor, fundingVoteManagerRoles } from "./config";
-import { FundingVoteApi } from "./types";
+import type { FundingVote, MyBallot } from "./types";
 
-const auth = vi.hoisted(() => ({
-  orgRoles: [] as { org: string; role: "LEAD" | "MEMBER" }[],
+const core = vi.hoisted(() => ({
+  get: vi.fn(),
+  post: vi.fn(),
+  put: vi.fn(),
+}));
+const ballots = vi.hoisted(() => ({
+  hasPendingBallot: vi.fn(),
+  localBallots: vi.fn(),
+  prepareCredential: vi.fn(),
+  recoverBallot: vi.fn(),
+  submitBallot: vi.fn(),
+  verifyFundingVote: vi.fn(),
+}));
+const guard = vi.hoisted(() => ({
+  manage: false,
+  roles: vi.fn(),
 }));
 
-vi.mock("@ui/components/AuthContext", () => ({
-  useAuth: () => ({
-    userData: { email: "lead@illinois.edu" },
-    orgRoles: auth.orgRoles,
-  }),
+vi.mock("@ui/util/api", () => ({ useApi: () => core }));
+vi.mock("./ballotClient", () => ({
+  ...ballots,
+  downloadFundingVote: vi.fn(),
 }));
-
-const guardRoles = vi.hoisted(() => ({ last: null as unknown }));
 vi.mock("@ui/components/AuthGuard", () => ({
   AuthGuard: ({
     children,
     resourceDef,
   }: {
     children: React.ReactNode;
-    resourceDef: { validRoles: unknown };
+    resourceDef: { validRoles: AppRoles[] };
   }) => {
-    guardRoles.last = resourceDef.validRoles;
-    return <>{children}</>;
+    guard.roles(resourceDef.validRoles);
+    return resourceDef.validRoles.length === 0 || guard.manage
+      ? children
+      : null;
   },
 }));
+vi.unmock("@mantine/hooks");
+vi.unmock("react-router-dom");
 
-const navigation = vi.hoisted(() => ({
-  mock: null as null | ReturnType<typeof vi.fn>,
-}));
-vi.mock("react-router-dom", async () => {
-  const actual =
-    await vi.importActual<typeof import("react-router-dom")>(
-      "react-router-dom",
-    );
-  return {
-    ...actual,
-    useNavigate: () => navigation.mock!,
-  };
-});
+const base = "/api/v1/fundingVotes";
+const vote: FundingVote = {
+  voteId: "9810c3d0-e9c9-5086-8fc9-fff9be376452",
+  requestId: "request-1",
+  title: "Robot parts",
+  amountCents: 45000,
+  requestingOrg: "S03",
+  scheme: "acm-voting-v5",
+  proposalBinding: "ab".repeat(32),
+  fingerprint: "ca".repeat(32),
+  rule: { numerator: 1, denominator: 2, inclusive: false, zeroPass: false },
+  deadline: null,
+  organizations: ["S01", "S02", "S03"],
+  eligibleOrgs: ["S02"],
+  registeredOrgs: ["S02"],
+  stage: "open",
+  createdAt: "2026-12-08T18:00:00.000Z",
+  createdBy: "manager@illinois.edu",
+  authorityUrl: "https://votes.example.com",
+};
+const detailPath = `/fundingVote/${vote.voteId}`;
+const apiPath = `${base}/${vote.voteId}`;
+const ballot: MyBallot = {
+  orgId: "S02",
+  receipt: "ab".repeat(32),
+  submittedAt: "2026-12-08T18:30:00.000Z",
+  acknowledgement: {
+    body: { fingerprint: vote.fingerprint, receipt: "ab".repeat(32) },
+    signature: "12".repeat(64),
+  },
+};
 
-const ORGS = ["S01", "S02", "S03"] as OrganizationId[];
-
-// Same email as the mocked logged-in user.
-const newApi = () =>
-  createMockFundingVoteApi({
-    storage: null,
-    latency: false,
-    currentUser: "lead@illinois.edu",
-  });
-
-const createVote = (api: FundingVoteApi, title = "Snacks") =>
-  api.createVote({
-    title,
-    amountCents: 45000,
-    requestingOrg: "S03" as OrganizationId,
-    rule: { numerator: 1, denominator: 2, inclusive: false, zeroPass: false },
-    deadline: null,
-    organizations: ORGS,
-  });
-
-const renderAt = (path: string, api: FundingVoteApi) =>
+const renderAt = (path: string) =>
   render(
     <MantineProvider forceColorScheme="light">
       <MemoryRouter initialEntries={[path]}>
         <Routes>
-          <Route
-            path="/fundingVote"
-            element={<FundingVoteListPage api={api} />}
-          />
+          <Route path="/fundingVote" element={<FundingVoteListPage />} />
           <Route
             path="/fundingVote/manage"
-            element={<FundingVoteManagePage api={api} />}
+            element={<FundingVoteManagePage />}
           />
           <Route
             path="/fundingVote/:voteId"
-            element={<FundingVoteDetailPage api={api} />}
+            element={<FundingVoteDetailPage />}
           />
         </Routes>
       </MemoryRouter>
@@ -95,54 +103,93 @@ const renderAt = (path: string, api: FundingVoteApi) =>
   );
 
 beforeEach(() => {
-  auth.orgRoles = [];
-  navigation.mock = vi.fn();
-});
-
-describe("eligibleOrgsFor", () => {
-  it("returns the participating orgs the user leads", () => {
-    expect(
-      eligibleOrgsFor({ organizations: ORGS }, [
-        { org: "S02" as OrganizationId, role: "LEAD" },
-        { org: "S03" as OrganizationId, role: "MEMBER" },
-      ]),
-    ).toEqual(["S02"]);
-  });
+  vi.clearAllMocks();
+  guard.manage = false;
+  core.get.mockImplementation(async (path: string) => ({
+    data: path === base ? [vote] : vote,
+  }));
+  ballots.localBallots.mockReturnValue([]);
+  ballots.hasPendingBallot.mockReturnValue(false);
 });
 
 describe("Funding vote list", () => {
-  it("lists requests and opens one when clicked", async () => {
+  it("loads real records and opens the selected vote", async () => {
     const user = userEvent.setup();
-    const api = newApi();
-    const vote = await createVote(api, "Robot parts");
-    renderAt("/fundingVote", api);
-
-    expect(await screen.findByText("Robot parts")).toBeInTheDocument();
-    expect(
-      screen.getAllByText("Hackathon travel funding").length,
-    ).toBeGreaterThan(0);
-    const row = screen.getByText("Robot parts").closest("tr")!;
+    renderAt("/fundingVote");
+    const row = (await screen.findByText(vote.title)).closest("tr")!;
     expect(within(row).getByText("$450")).toBeInTheDocument();
     expect(within(row).getByText("Not voted yet")).toBeInTheDocument();
-
     await user.click(within(row).getByRole("button", { name: "Vote" }));
-    expect(navigation.mock).toHaveBeenCalledTimes(1);
-    expect(navigation.mock).toHaveBeenCalledWith(`/fundingVote/${vote.voteId}`);
+    expect(
+      await screen.findByRole("button", { name: "Yes" }),
+    ).toBeInTheDocument();
+    expect(core.get).toHaveBeenCalledWith(base);
+    expect(core.get).toHaveBeenCalledWith(apiPath);
+  });
+
+  it("keeps the page visible when the Core voting endpoint is unavailable", async () => {
+    core.get.mockRejectedValue(
+      Object.assign(new AxiosError("Not found"), { response: { status: 404 } }),
+    );
+    renderAt("/fundingVote");
+
+    expect(
+      screen.getByRole("heading", { name: "Funding Votes" }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByText(
+        "Funding votes are unavailable in this environment.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Vote" })).toBeNull();
   });
 });
 
 describe("Funding vote detail", () => {
-  it("lets a lead vote with one click plus confirmation", async () => {
+  it("does not give voting access based on roster or local ballots", async () => {
+    core.get.mockResolvedValue({ data: { ...vote, eligibleOrgs: [] } });
+    ballots.localBallots.mockReturnValue([ballot]);
+    renderAt(detailPath);
+    expect(
+      await screen.findByText(/Only leads of the participating/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: "Download proof of vote" }),
+    ).toBeNull();
+    expect(ballots.submitBallot).not.toHaveBeenCalled();
+  });
+
+  it("sends only the organization's public commitment during registration", async () => {
     const user = userEvent.setup();
-    auth.orgRoles = [{ org: "S02", role: "LEAD" }];
-    const api = newApi();
-    const vote = await createVote(api);
-    renderAt(`/fundingVote/${vote.voteId}`, api);
+    core.get.mockResolvedValue({
+      data: { ...vote, stage: "registration", registeredOrgs: [] },
+    });
+    core.put.mockResolvedValue({ data: { ...vote, stage: "registration" } });
+    ballots.prepareCredential.mockResolvedValue(vote.proposalBinding);
+    renderAt(detailPath);
+
+    await user.click(
+      await screen.findByRole("button", { name: "Register this device" }),
+    );
+    expect(
+      await screen.findByRole("button", { name: "Credential registered" }),
+    ).toBeDisabled();
+    expect(ballots.prepareCredential).toHaveBeenCalledWith(vote.voteId, "S02");
+    expect(core.put).toHaveBeenCalledWith(`${apiPath}/registration`, {
+      orgId: "S02",
+      commitment: vote.proposalBinding,
+    });
+  });
+
+  it("submits through the anonymous ballot client after confirmation", async () => {
+    const user = userEvent.setup();
+    ballots.submitBallot.mockResolvedValue(ballot);
+    renderAt(detailPath);
 
     await user.click(await screen.findByRole("button", { name: "Yes" }));
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent("Vote Yes");
-    expect(dialog).toHaveTextContent("can't change your vote");
     await user.click(
       within(dialog).getByRole("button", { name: "Submit vote" }),
     );
@@ -150,130 +197,146 @@ describe("Funding vote detail", () => {
     expect(
       await screen.findByText("Your vote has been recorded"),
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "Download proof of vote" }),
-    ).toBeInTheDocument();
-    expect(await api.getMyBallots(vote.voteId)).toMatchObject([
-      { orgId: "S02" },
-    ]);
+    expect(ballots.submitBallot).toHaveBeenCalledWith(vote, "S02", "yes");
+    expect(core.post).not.toHaveBeenCalled();
+    expect(makeProof(vote, ballot)).not.toHaveProperty("orgId");
   });
 
-  it("shows Already voted when another lead of the same org voted", async () => {
-    auth.orgRoles = [{ org: "S02", role: "LEAD" }];
-    const otherLead = createMockFundingVoteApi({
-      storage: null,
-      latency: false,
-      currentUser: "other-lead@illinois.edu",
-    });
-    const vote = await createVote(otherLead);
-    await otherLead.castBallot(vote.voteId, "S02", "no");
-    renderAt(`/fundingVote/${vote.voteId}`, otherLead);
-
-    expect(await screen.findByText("Already voted")).toBeInTheDocument();
-    expect(screen.getByText(/other-lead@illinois.edu/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
-  });
-
-  it("switches to Already voted if another lead votes first", async () => {
+  it("checks an uploaded proof with the real verification interface", async () => {
     const user = userEvent.setup();
-    auth.orgRoles = [{ org: "S02", role: "LEAD" }];
-    const otherLead = createMockFundingVoteApi({
-      storage: null,
-      latency: false,
-      currentUser: "other-lead@illinois.edu",
+    const published = { ...vote, stage: "tallied", outcome: "pass" };
+    core.get.mockResolvedValue({ data: published });
+    ballots.verifyFundingVote.mockResolvedValue({
+      status: "SUCCESS",
+      steps: [],
+      checkedBallot: true,
+      outcome: "pass",
     });
-    const vote = await createVote(otherLead);
-    // The other lead's vote lands between page load and our submit.
-    const api: FundingVoteApi = {
-      ...otherLead,
-      castBallot: async (voteId, orgId) => {
-        await otherLead.castBallot(voteId, orgId, "no");
-        throw new Error("This organization has already voted.");
+    renderAt(detailPath);
+
+    await screen.findByRole("button", { name: "Upload proof of vote" });
+    const input =
+      document.querySelector<HTMLInputElement>('input[type="file"]')!;
+    const proof = new File(
+      [JSON.stringify(makeProof(vote, ballot))],
+      "proof.json",
+      {
+        type: "application/json",
       },
-    };
-    renderAt(`/fundingVote/${vote.voteId}`, api);
-
-    await user.click(await screen.findByRole("button", { name: "Yes" }));
-    await user.click(
-      within(await screen.findByRole("dialog")).getByRole("button", {
-        name: "Submit vote",
-      }),
     );
-    expect(await screen.findByText("Already voted")).toBeInTheDocument();
-    expect(screen.queryByText("Vote not saved")).toBeNull();
-  });
-
-  it("shows the result and checks an uploaded proof of vote", async () => {
-    const user = userEvent.setup();
-    auth.orgRoles = [{ org: "S01", role: "LEAD" }];
-    const api = newApi();
-    const vote = await createVote(api);
-    const ballot = await api.castBallot(vote.voteId, "S01", "yes");
-    await api.closeVote(vote.voteId);
-    await api.tallyVote(vote.voteId);
-    renderAt(`/fundingVote/${vote.voteId}`, api);
-
-    expect(await screen.findByText("Approved")).toBeInTheDocument();
-    const proof = makeProof(vote, ballot);
-    const file = new File([JSON.stringify(proof)], "proof.json", {
-      type: "application/json",
-    });
-    const input = document.querySelector(
-      'input[type="file"]',
-    ) as HTMLInputElement;
-    await user.upload(input, file);
+    await user.upload(input, proof);
     expect(
       await screen.findByText("Your vote was counted"),
     ).toBeInTheDocument();
+    expect(ballots.verifyFundingVote).toHaveBeenCalledWith(
+      published,
+      vote.fingerprint,
+      JSON.stringify(ballot.acknowledgement),
+    );
   });
 
-  it("rejects a file that isn't a proof of vote", async () => {
+  it("recovers a saved ballot receipt after the vote closes", async () => {
     const user = userEvent.setup();
-    const api = newApi();
-    const vote = await createVote(api);
-    await api.closeVote(vote.voteId);
-    await api.tallyVote(vote.voteId);
-    renderAt(`/fundingVote/${vote.voteId}`, api);
+    const closed = { ...vote, stage: "closed" };
+    core.get.mockResolvedValue({ data: closed });
+    ballots.hasPendingBallot.mockReturnValue(true);
+    ballots.recoverBallot.mockResolvedValue(ballot);
+    renderAt(detailPath);
 
-    await screen.findByText(/Not approved|Approved/);
-    const input = document.querySelector(
-      'input[type="file"]',
-    ) as HTMLInputElement;
-    await user.upload(
-      input,
-      new File(["hello"], "notes.json", { type: "application/json" }),
+    await user.click(
+      await screen.findByRole("button", { name: "Recover Vote Receipt" }),
     );
     expect(
-      await screen.findByText(/isn't a proof of vote/),
+      await screen.findByText("Your vote has been recorded"),
     ).toBeInTheDocument();
+    expect(ballots.recoverBallot).toHaveBeenCalledExactlyOnceWith(
+      closed,
+      "S02",
+    );
+    expect(ballots.submitBallot).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
   });
 });
 
 describe("Manage funding votes", () => {
-  it("is guarded by the manager role once preview mode ends", () => {
-    // Preview mode keeps it open; otherwise it requires FUNDING_VOTE_MANAGER.
-    expect([[], [AppRoles.FUNDING_VOTE_MANAGER]]).toContainEqual(
-      fundingVoteManagerRoles,
-    );
+  it("requires the funding vote manager role", () => {
+    renderAt("/fundingVote/manage");
+    expect(guard.roles).toHaveBeenCalledWith([AppRoles.FUNDING_VOTE_MANAGER]);
+    expect(
+      screen.queryByRole("heading", { name: "Manage Funding Votes" }),
+    ).toBeNull();
   });
 
-  it("ending a vote counts it and publishes the result; no creating", async () => {
+  it("starts registration from a funding request with the default rule", async () => {
     const user = userEvent.setup();
-    const api = newApi();
-    const vote = await createVote(api, "Robot parts");
-    renderAt("/fundingVote/manage", api);
-    expect(guardRoles.last).toEqual(fundingVoteManagerRoles);
+    guard.manage = true;
+    core.post.mockResolvedValue({ data: { ...vote, stage: "registration" } });
+    renderAt("/fundingVote/manage");
 
-    const row = (await screen.findByText("Robot parts")).closest("tr")!;
-    await user.click(within(row).getByRole("button", { name: "End Voting" }));
+    await user.click(screen.getByRole("button", { name: "Create Vote" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    await user.type(
+      dialog.getByRole("textbox", { name: "Funding request ID" }),
+      vote.requestId,
+    );
+    await user.click(
+      dialog.getByRole("button", { name: "Start Registration" }),
+    );
+    expect(core.post).toHaveBeenCalledExactlyOnceWith(base, {
+      requestId: vote.requestId,
+      rule: vote.rule,
+      deadline: null,
+    });
+  });
+
+  it("submits one close request and refreshes the server result", async () => {
+    const user = userEvent.setup();
+    guard.manage = true;
+    core.post.mockImplementation(async () => {
+      const published = { ...vote, stage: "tallied", outcome: "pass" };
+      core.get.mockResolvedValue({ data: [published] });
+      return { data: published };
+    });
+    renderAt("/fundingVote/manage");
+    await user.click(await screen.findByRole("button", { name: "End Voting" }));
     await user.click(
       within(await screen.findByRole("dialog")).getByRole("button", {
         name: "End Voting",
       }),
     );
-    await waitFor(async () =>
-      expect((await api.getVote(vote.voteId)).stage).toBe("tallied"),
+    expect(await screen.findByText("Passed")).toBeInTheDocument();
+    expect(core.post).toHaveBeenCalledExactlyOnceWith(`${apiPath}/close`);
+  });
+
+  it("restarts expired preparation as a fresh registration", async () => {
+    const user = userEvent.setup();
+    guard.manage = true;
+    const expired = { ...vote, stage: "expired", fingerprint: "" };
+    const next = {
+      ...vote,
+      voteId: "new-vote",
+      stage: "registration",
+      restartedFrom: vote.voteId,
+    };
+    core.get.mockResolvedValue({ data: [expired] });
+    core.post.mockImplementation(async () => {
+      core.get.mockResolvedValue({ data: [expired, next] });
+      return { data: next };
+    });
+    renderAt("/fundingVote/manage");
+
+    await user.click(
+      await screen.findByRole("button", { name: "Restart Vote" }),
     );
-    expect(screen.queryByRole("button", { name: /Create/ })).toBeNull();
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getByText(/must register again/)).toBeInTheDocument();
+    await user.click(
+      dialog.getByRole("button", { name: "Start Registration" }),
+    );
+    expect(await screen.findByText("Registration")).toBeInTheDocument();
+    expect(core.post).toHaveBeenCalledExactlyOnceWith(`${apiPath}/restart`, {
+      deadline: null,
+    });
+    expect(screen.queryByRole("button", { name: "Restart Vote" })).toBeNull();
   });
 });

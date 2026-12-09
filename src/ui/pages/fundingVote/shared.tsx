@@ -31,6 +31,16 @@ export const formatDateTime = (iso: string) =>
 
 /** One badge per vote: Open, Closed (counting), Passed, or Failed. */
 export const StatusBadge: React.FC<{ vote: FundingVote }> = ({ vote }) => {
+  if (vote.stage === "expired") {
+    return <Badge color="gray">Expired</Badge>;
+  }
+  if (vote.stage === "registration" || vote.stage === "preparing") {
+    return (
+      <Badge color="gray">
+        {vote.stage === "registration" ? "Registration" : "Preparing"}
+      </Badge>
+    );
+  }
   if (vote.stage === "tallied" && vote.outcome) {
     return vote.outcome === "pass" ? (
       <Badge color="green">Passed</Badge>
@@ -110,10 +120,7 @@ export const downloadJson = (filename: string, value: unknown) => {
 };
 
 export const proofFilename = (proof: ProofOfVote) =>
-  `proof-of-vote-${proof.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${proof.orgId}.json`;
-
-export const publicRecordFilename = (vote: FundingVote) =>
-  `funding-vote-${vote.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-public-record.json`;
+  `proof-of-vote-${proof.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${proof.voteId}.json`;
 
 /** Parse an uploaded proof-of-vote file, or explain what's wrong with it. */
 export const parseProof = (

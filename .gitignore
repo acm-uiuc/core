@@ -147,3 +147,11 @@ src/api/package.lambda.json
 tfplan
 .DS_Store
 openapitools.json
+
+# Funding-vote local state and compiled artifacts
+/src/fundingVote/build/
+/src/fundingVote/target/
+/src/fundingVote/.venv/
+/src/fundingVote/.local-votes/
+/src/fundingVote/**/__pycache__/
+/src/ui/public/funding-vote/voting_engine.wasm

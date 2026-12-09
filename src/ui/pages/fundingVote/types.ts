@@ -1,18 +1,14 @@
 import { OrganizationId } from "@acm-uiuc/js-shared";
 
-/**
- * Types for the Funding Vote page.
- *
- * These mirror the ACM infra voting prototype: each participating organization
- * casts one immutable Yes / No / Abstain ballot, missing ballots become
- * abstentions, and only a Pass / Fail decision is published. Move these into
- * `@common/types` (as zod schemas) once the backend exists.
- */
-
 export type BallotChoice = "yes" | "no" | "abstain";
 
-/** Voting opens on creation, closes manually or at the deadline, then is tallied. */
-export type VoteStage = "open" | "closed" | "tallied";
+export type VoteStage =
+  | "registration"
+  | "preparing"
+  | "open"
+  | "closed"
+  | "tallied"
+  | "expired";
 
 export type VoteOutcome = "pass" | "fail";
 
@@ -30,7 +26,14 @@ export interface PassRule {
 }
 
 export interface FundingVote {
+  scheme: "acm-voting-v5";
+  requestId: string;
+  proposalBinding: string;
+  authorityUrl?: string;
+  eligibleOrgs: OrganizationId[];
+  registeredOrgs: OrganizationId[];
   voteId: string;
+  restartedFrom?: string;
   title: string;
   description?: string;
   /** Amount requested, in cents. */
@@ -59,47 +62,12 @@ export interface BallotAcknowledgement {
   signature: string;
 }
 
-/**
- * The ballot cast for one of the current user's organizations. Ballots belong
- * to the organization, not the person: if any lead of an org has voted, every
- * lead of that org gets this back and can't vote again.
- */
+/** A ballot acknowledgement saved on this device for one organization. */
 export interface MyBallot {
   orgId: OrganizationId;
   receipt: string;
   acknowledgement: BallotAcknowledgement;
   submittedAt: string;
-  /** Email of the lead who cast the organization's vote. */
-  submittedBy: string;
-}
-
-export interface CreateVoteInput {
-  title: string;
-  description?: string;
-  /** Amount requested, in cents. */
-  amountCents: number;
-  /** The organization asking for the money. */
-  requestingOrg: OrganizationId;
-  rule: PassRule;
-  deadline: string | null;
-  organizations: OrganizationId[];
-}
-
-/** The public files needed to verify a vote independently. */
-export interface PublicRecord {
-  election: Pick<
-    FundingVote,
-    | "voteId"
-    | "title"
-    | "amountCents"
-    | "requestingOrg"
-    | "rule"
-    | "deadline"
-    | "organizations"
-  > & { fingerprint: string };
-  /** Receipts on the final board, sorted. One row per organization. */
-  board: string[];
-  outcome: VoteOutcome;
 }
 
 export type AuditStatus =
@@ -144,18 +112,33 @@ export const auditStatusMessages: Record<AuditStatus, string> = {
 
 export interface FundingVoteApi {
   listVotes: () => Promise<FundingVote[]>;
+  register: (voteId: string, orgId: OrganizationId) => Promise<FundingVote>;
+  createFromRequest: (
+    requestId: string,
+    rule: PassRule,
+    deadline: string | null,
+  ) => Promise<FundingVote>;
+  openVote: (voteId: string) => Promise<FundingVote>;
+  restartVote: (
+    voteId: string,
+    deadline: string | null,
+  ) => Promise<FundingVote>;
+  resetRegistration: (
+    voteId: string,
+    orgId: OrganizationId,
+  ) => Promise<FundingVote>;
+  downloadPublicRecord: (voteId: string) => Promise<void>;
   getVote: (voteId: string) => Promise<FundingVote>;
-  /** Ballots cast in this vote by organizations the current user can vote for. */
+  /** Ballot acknowledgements for this vote saved on this device. */
   getMyBallots: (voteId: string) => Promise<MyBallot[]>;
+  hasPendingBallot: (vote: FundingVote, orgId: OrganizationId) => boolean;
+  recoverBallot: (voteId: string, orgId: OrganizationId) => Promise<MyBallot>;
   castBallot: (
     voteId: string,
     orgId: OrganizationId,
     choice: BallotChoice,
   ) => Promise<MyBallot>;
-  createVote: (input: CreateVoteInput) => Promise<FundingVote>;
   closeVote: (voteId: string) => Promise<FundingVote>;
-  tallyVote: (voteId: string) => Promise<FundingVote>;
-  getPublicRecord: (voteId: string) => Promise<PublicRecord>;
   /** Verify the published result, and optionally that a ballot was counted. */
   audit: (
     voteId: string,
@@ -173,7 +156,6 @@ export interface ProofOfVote {
   kind: "acm-funding-vote-proof";
   voteId: string;
   title: string;
-  orgId: OrganizationId;
   fingerprint: string;
   acknowledgement: BallotAcknowledgement;
 }

@@ -10,7 +10,7 @@ yarn_install_params = --production --frozen-lockfile
 yarn_env = npm_config_arch=arm64 npm_config_platform=linux npm_config_libc=glibc
 GIT_HASH := $(shell git rev-parse --short HEAD)
 
-.PHONY: clean
+.PHONY: clean build_funding_vote
 
 
 clean:
@@ -56,6 +56,11 @@ build: src/
 				mv node_modules/ layer/nodejs"
 	make generate_clients
 
+build_funding_vote:
+	rustup target add wasm32-unknown-unknown
+	sh src/fundingVote/build-browser.sh
+	docker build --platform linux/arm64 --target bundle --output type=local,dest=dist/fundingVote src/fundingVote
+
 generate_clients:
 	OPENAPI_SPEC=$(shell pwd)/dist_ui/docs/openapi.json node dist/api/generateClients.js && \
 	cd dist/clients/typescript-fetch && npm run build
@@ -72,6 +77,7 @@ deploy_prod:
 	rm terraform/envs/prod/tfplan
 
 deploy_qa:
+	chmod 0755 dist/fundingVote/voting-core
 	@echo "Deploying Terraform..."
 	terraform -chdir=terraform/envs/qa init -lockfile=readonly
 	terraform -chdir=terraform/envs/qa plan -out=tfplan -var="current_active_region=$(current_active_region)"

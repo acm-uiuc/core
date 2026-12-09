@@ -1,0 +1,608 @@
+import type { OrganizationId } from "@acm-uiuc/js-shared";
+import type {
+  AuditReport,
+  AuditStatus,
+  BallotAcknowledgement,
+  BallotChoice,
+  FundingVote,
+  MyBallot,
+} from "./types";
+
+type ProofInput = Record<string, unknown>;
+type Ballot = {
+  nullifier: string;
+  c1: string;
+  c2: string;
+  authorization_proof: string;
+};
+type Opening = { ballot: Ballot; code: number; randomness: string };
+type Row = Ballot & {
+  slot: number;
+  input_labels: string[];
+  encoding_proof: string;
+};
+type Manifest = {
+  protocol: string;
+  scheme: string;
+  spec: { credentials: string[] };
+  slots: unknown[];
+  authority: { signing_key: string; intake_key: string };
+  capsule_sha256: string;
+  capsule_bytes: number;
+  pad_sha256: string;
+  proposal_sha256?: string;
+  proving_key_sha256: { authorization: string };
+  authorization_vk: string;
+  encoding_vk: string;
+  default_authorization_commitment: string;
+};
+type Board = {
+  fingerprint: string;
+  phase: "open" | "closed";
+  rows: Row[];
+  snapshot: string;
+  pad: string;
+  signature: string;
+};
+type Pending = {
+  choice: BallotChoice;
+  packet: { receipt: string; fingerprint: string };
+};
+type Credential = { secret: string; organization: string; commitment: string };
+
+const values = { yes: 1, no: 2, abstain: 3 };
+const awardMethod = "verified-uniform-release-v5";
+const downloadLinkType = "application/vnd.acm.funding-vote-link+json";
+const suite = "acm-sealed-rsa3072-oaep-sha256-aes256gcm-v1";
+const signatureDomain = "ACM-VOTING-V4-SIGN\0";
+const encoder = new TextEncoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
+const protocolFiles = [
+  "election.json",
+  "capsule.bin",
+  "board.json",
+  "result.json",
+] as const;
+const isHex = (value: unknown, bytes: number): value is string =>
+  typeof value === "string" &&
+  value.length === bytes * 2 &&
+  /^[0-9a-f]+$/.test(value);
+
+const bytes = (value: string) => {
+  if (!isHex(value, value.length / 2) || value.length % 2) {
+    throw new Error("Invalid hexadecimal voting data.");
+  }
+  return Uint8Array.from(value.match(/../g) ?? [], (pair) =>
+    Number.parseInt(pair, 16),
+  );
+};
+const hex = (value: ArrayBuffer | Uint8Array) =>
+  Array.from(
+    value instanceof ArrayBuffer ? new Uint8Array(value) : value,
+    (byte) => byte.toString(16).padStart(2, "0"),
+  ).join("");
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) {
+    return `[${value.map(canonical).join(",")}]`;
+  }
+  if (typeof value === "object" && value !== null) {
+    const object = value as Record<string, unknown>;
+    return `{${Object.keys(object)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`)
+      .join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+const digest = async (data: Uint8Array<ArrayBuffer>) =>
+  hex(await crypto.subtle.digest("SHA-256", data));
+const jsonHash = (value: unknown) => digest(encoder.encode(canonical(value)));
+
+let worker: Worker | undefined;
+let nextRequest = 0;
+const tasks = new Map<
+  number,
+  { resolve: (out: unknown) => void; reject: (err: Error) => void }
+>();
+
+function execute<T>(input: ProofInput): Promise<T> {
+  if (!worker) {
+    worker = new Worker(new URL("./crypto.worker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker.onmessage = ({
+      data,
+    }: MessageEvent<{ id: number; value?: unknown; error?: string }>) => {
+      const task = tasks.get(data.id);
+      tasks.delete(data.id);
+      if (data.error) {
+        task?.reject(new Error(data.error));
+      } else {
+        task?.resolve(data.value);
+      }
+    };
+    worker.onerror = () => {
+      for (const task of tasks.values()) {
+        task.reject(new Error("The voting proof engine stopped."));
+      }
+      tasks.clear();
+      worker?.terminate();
+      worker = undefined;
+    };
+  }
+  const id = ++nextRequest;
+  return new Promise((resolve, reject) => {
+    tasks.set(id, { resolve: (value) => resolve(value as T), reject });
+    worker?.postMessage({ id, input });
+  });
+}
+
+const storage = (voteId: string, kind: string, org: OrganizationId) =>
+  `acm-funding-vote-v5:${voteId}:${kind}:${org}`;
+const read = <T>(key: string): T | undefined => {
+  const value = localStorage.getItem(key);
+  return value === null ? undefined : (JSON.parse(value) as T);
+};
+const write = (key: string, value: unknown) =>
+  localStorage.setItem(key, JSON.stringify(value));
+
+export async function prepareCredential(voteId: string, org: OrganizationId) {
+  const key = storage(voteId, "credential", org);
+  return navigator.locks.request(key, async () => {
+    const previous = read<Credential>(key);
+    if (previous) {
+      return previous.commitment;
+    }
+    const { wallet, credential } = await execute<{
+      wallet: { secret: string };
+      credential: string;
+    }>({ op: "credential" });
+    write(key, {
+      secret: wallet.secret,
+      organization: org,
+      commitment: credential,
+    });
+    return credential;
+  });
+}
+
+export const localBallots = (voteId: string, organizations: OrganizationId[]) =>
+  organizations.flatMap((org) => {
+    const ballot = read<MyBallot>(storage(voteId, "receipt", org));
+    return ballot ? [ballot] : [];
+  });
+
+export function hasPendingBallot(vote: FundingVote, org: OrganizationId) {
+  try {
+    const pending = read<Pending>(storage(vote.voteId, "packet", org));
+    return pending?.packet?.fingerprint === vote.fingerprint;
+  } catch {
+    return false;
+  }
+}
+
+function endpoint(vote: FundingVote, path: string) {
+  if (!vote.authorityUrl || !/^[0-9a-f-]{36}$/.test(vote.voteId)) {
+    throw new Error("Voting service is unavailable.");
+  }
+  const origin = new URL(vote.authorityUrl);
+  if (
+    origin.protocol !== "https:" &&
+    !["localhost", "127.0.0.1"].includes(origin.hostname)
+  ) {
+    throw new Error("Invalid voting service address.");
+  }
+  return new URL(
+    `elections/${vote.voteId}/${path}`,
+    vote.authorityUrl.replace(/\/?$/, "/"),
+  );
+}
+
+async function anonymousRequest(
+  vote: FundingVote,
+  path: string,
+  body?: unknown,
+) {
+  const response = await fetch(endpoint(vote, path), {
+    method: body === undefined ? "GET" : "POST",
+    headers:
+      body === undefined ? undefined : { "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!response.ok) {
+    throw new Error(
+      response.status === 409
+        ? "This ballot could not be accepted or voting has closed."
+        : "The voting service could not complete the request.",
+    );
+  }
+  return response;
+}
+
+async function file(vote: FundingVote, name: string) {
+  const response = await anonymousRequest(vote, `files/${name}?direct=1`);
+  if (response.headers.get("Content-Type") !== downloadLinkType) {
+    return response.arrayBuffer();
+  }
+
+  // A separate request preserves the portal origin for S3's CORS check.
+  const { url } = (await response.json()) as { url: string };
+  const download = new URL(url);
+  if (
+    download.protocol !== "https:" ||
+    download.username ||
+    download.password
+  ) {
+    throw new Error("Invalid voting file address.");
+  }
+  const fileResponse = await fetch(download, {
+    credentials: "omit",
+    referrerPolicy: "no-referrer",
+    redirect: "error",
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!fileResponse.ok) {
+    throw new Error("Could not download the voting file.");
+  }
+  return fileResponse.arrayBuffer();
+}
+const parseFile = <T>(value: ArrayBuffer): T =>
+  JSON.parse(decoder.decode(value)) as T;
+
+async function verifySignature(
+  keyHex: string,
+  signature: string,
+  body: unknown,
+) {
+  if (!isHex(keyHex, 32) || !isHex(signature, 64)) {
+    return false;
+  }
+  const key = await crypto.subtle.importKey(
+    "raw",
+    bytes(keyHex),
+    "Ed25519",
+    false,
+    ["verify"],
+  );
+  return crypto.subtle.verify(
+    "Ed25519",
+    key,
+    bytes(signature),
+    encoder.encode(signatureDomain + canonical(body)),
+  );
+}
+
+const receipt = (fingerprint: string, ballot: Ballot) =>
+  jsonHash([
+    "ACM-V4-RECEIPT",
+    fingerprint,
+    ballot.nullifier,
+    ballot.c1,
+    ballot.c2,
+  ]);
+
+const engineContext = (manifest: Manifest) => ({
+  spec: manifest.spec,
+  authorization_vk: manifest.authorization_vk,
+  encoding_vk: manifest.encoding_vk,
+  default_authorization_commitment: manifest.default_authorization_commitment,
+});
+
+async function manifestAt(vote: FundingVote, fingerprint: string) {
+  if (!isHex(fingerprint, 32)) {
+    throw new Error("A saved election fingerprint is required.");
+  }
+  const manifest = parseFile<Manifest>(await file(vote, "election.json"));
+  if (
+    (await jsonHash(manifest)) !== fingerprint ||
+    manifest.protocol !== "acm-voting-private-participation-v5" ||
+    manifest.scheme !== "bhr12-four-row-hmac-sha256-255-v1" ||
+    (vote.proposalBinding !== undefined &&
+      manifest.proposal_sha256 !== vote.proposalBinding) ||
+    !Number.isInteger(manifest.capsule_bytes) ||
+    manifest.capsule_bytes < 1 ||
+    manifest.capsule_bytes > 3_000_000 ||
+    !Array.isArray(manifest.slots) ||
+    manifest.slots.length < 1 ||
+    manifest.slots.length > 64 ||
+    manifest.slots.length !== manifest.spec.credentials.length
+  ) {
+    throw new Error(
+      "The election does not match its saved fingerprint or configuration.",
+    );
+  }
+  return manifest;
+}
+
+async function seal(manifest: Manifest, fingerprint: string, opening: Opening) {
+  const id = await receipt(fingerprint, opening.ballot);
+  const rsa = await crypto.subtle.importKey(
+    "spki",
+    bytes(manifest.authority.intake_key),
+    {
+      name: "RSA-OAEP",
+      hash: "SHA-256",
+    },
+    false,
+    ["encrypt"],
+  );
+  const aes = await crypto.subtle.generateKey(
+    { name: "AES-GCM", length: 256 },
+    true,
+    ["encrypt"],
+  );
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const header = {
+    fingerprint,
+    suite,
+    nonce: hex(nonce),
+    receipt: id,
+    wrapped_key: hex(
+      await crypto.subtle.encrypt(
+        {
+          name: "RSA-OAEP",
+          label: encoder.encode(canonical([suite, fingerprint, id])),
+        },
+        rsa,
+        await crypto.subtle.exportKey("raw", aes),
+      ),
+    ),
+  };
+  const ciphertext = await crypto.subtle.encrypt(
+    {
+      name: "AES-GCM",
+      iv: nonce,
+      additionalData: encoder.encode(canonical(header)),
+      tagLength: 128,
+    },
+    aes,
+    encoder.encode(canonical({ fingerprint, ballot: opening })),
+  );
+  return { ...header, ciphertext: hex(ciphertext) };
+}
+
+export async function submitBallot(
+  vote: FundingVote,
+  org: OrganizationId,
+  choice: BallotChoice,
+) {
+  const key = storage(vote.voteId, "packet", org);
+  return navigator.locks.request(key, async () => {
+    const rootFingerprint = vote.fingerprint;
+    const manifest = await manifestAt(vote, rootFingerprint);
+    let pending = read<Pending>(key);
+    if (!pending) {
+      const wallet = read<Credential>(storage(vote.voteId, "credential", org));
+      if (!wallet || !manifest.spec.credentials.includes(wallet.commitment)) {
+        throw new Error(
+          "This device does not hold the registered voting credential.",
+        );
+      }
+      const authorizationPk = await file(vote, "authorization.pk");
+      if (
+        (await digest(new Uint8Array(authorizationPk))) !==
+        manifest.proving_key_sha256.authorization
+      ) {
+        throw new Error("The browser received the wrong proving key.");
+      }
+      const opening = await execute<Opening>({
+        op: "authorize",
+        ...engineContext(manifest),
+        wallet: { organization: wallet.organization, secret: wallet.secret },
+        code: values[choice],
+        proving_key: hex(authorizationPk),
+      });
+      pending = {
+        choice,
+        packet: await seal(manifest, rootFingerprint, opening),
+      };
+      write(key, pending);
+    }
+    if (
+      pending.choice !== choice ||
+      pending.packet.fingerprint !== rootFingerprint
+    ) {
+      throw new Error(
+        "Retry the exact ballot already prepared on this device.",
+      );
+    }
+    return submitPendingBallot(vote, org, pending, manifest);
+  });
+}
+
+export async function recoverBallot(vote: FundingVote, org: OrganizationId) {
+  const key = storage(vote.voteId, "packet", org);
+  return navigator.locks.request(key, async () => {
+    const pending = read<Pending>(key);
+    if (!pending || pending.packet.fingerprint !== vote.fingerprint) {
+      throw new Error("This device has no saved ballot for this vote.");
+    }
+    const manifest = await manifestAt(vote, vote.fingerprint);
+    return submitPendingBallot(vote, org, pending, manifest);
+  });
+}
+
+async function submitPendingBallot(
+  vote: FundingVote,
+  org: OrganizationId,
+  pending: Pending,
+  manifest: Manifest,
+) {
+  const acknowledged = await anonymousRequest(vote, "ballots", pending.packet);
+  const ack = (await acknowledged.json()) as BallotAcknowledgement;
+  if (
+    ack.body.fingerprint !== vote.fingerprint ||
+    ack.body.receipt !== pending.packet.receipt ||
+    !(await verifySignature(
+      manifest.authority.signing_key,
+      ack.signature,
+      ack.body,
+    ))
+  ) {
+    throw new Error("The acceptance acknowledgement is invalid.");
+  }
+  const ballot: MyBallot = {
+    orgId: org,
+    receipt: ack.body.receipt,
+    acknowledgement: ack,
+    submittedAt: new Date().toISOString(),
+  };
+  write(storage(vote.voteId, "receipt", org), ballot);
+  return ballot;
+}
+
+export async function verifyFundingVote(
+  vote: FundingVote,
+  fingerprint: string,
+  acknowledgement?: string,
+): Promise<AuditReport> {
+  const steps: AuditReport["steps"] = [];
+  const report = (
+    status: AuditStatus,
+    outcome?: "pass" | "fail",
+  ): AuditReport => ({
+    status,
+    steps,
+    outcome,
+    checkedBallot: Boolean(acknowledgement),
+  });
+  if (vote.fingerprint !== fingerprint) {
+    return report("WRONG_FINGERPRINT");
+  }
+  try {
+    const manifest = await manifestAt(vote, fingerprint);
+    steps.push({ label: "Election fingerprint and proposal", status: "valid" });
+    const [boardFile, capsuleFile, resultFile] = await Promise.all([
+      file(vote, "board.json"),
+      file(vote, "capsule.bin"),
+      file(vote, "result.json"),
+    ]);
+    const board = parseFile<Board>(boardFile);
+    const { signature, ...body } = board;
+    const { snapshot, ...snapshotBody } = body;
+    if (
+      board.fingerprint !== fingerprint ||
+      board.phase !== "closed" ||
+      !Array.isArray(board.rows) ||
+      board.rows.length !== manifest.slots.length ||
+      board.rows.some(
+        (row, index) => row.slot !== index || !isHex(row.nullifier, 32),
+      ) ||
+      new Set(board.rows.map((row) => row.nullifier)).size !==
+        board.rows.length ||
+      !(await verifySignature(
+        manifest.authority.signing_key,
+        signature,
+        body,
+      )) ||
+      (await jsonHash(snapshotBody)) !== snapshot ||
+      !isHex(board.pad, manifest.capsule_bytes)
+    ) {
+      return report("INVALID_ELECTION_RECORD");
+    }
+    const capsule = new Uint8Array(capsuleFile);
+    const pad = bytes(board.pad);
+    if (
+      capsule.length !== manifest.capsule_bytes ||
+      (await digest(capsule)) !== manifest.capsule_sha256 ||
+      (await digest(pad)) !== manifest.pad_sha256
+    ) {
+      return report("INVALID_ELECTION_RECORD");
+    }
+    const { valid } = await execute<{ valid: boolean }>({
+      op: "verify",
+      ...engineContext(manifest),
+      slots: manifest.slots,
+      rows: board.rows,
+    });
+    if (!valid) {
+      return report("INVALID_ELECTION_RECORD");
+    }
+    steps.push({ label: "Frozen board and ballot proofs", status: "valid" });
+    const circuit = JSON.parse(
+      decoder.decode(capsule.map((value, i) => value ^ pad[i])),
+    );
+    const { passed } = await execute<{ passed: boolean }>({
+      op: "evaluate",
+      spec: manifest.spec,
+      circuit,
+      labels: board.rows.flatMap((row) => row.input_labels),
+    });
+    const published = parseFile<{
+      fingerprint: string;
+      snapshot: string;
+      method: string;
+      passed: boolean;
+    }>(resultFile);
+    if (
+      published.fingerprint !== fingerprint ||
+      published.snapshot !== snapshot ||
+      published.method !== awardMethod ||
+      published.passed !== passed
+    ) {
+      return report("INVALID_ELECTION_RECORD");
+    }
+    steps.push({
+      label: "Election result independently recomputed",
+      status: "valid",
+    });
+    if (acknowledgement) {
+      let ack: BallotAcknowledgement;
+      try {
+        ack = JSON.parse(acknowledgement) as BallotAcknowledgement;
+        if (
+          !isHex(ack?.body?.fingerprint, 32) ||
+          !isHex(ack.body.receipt, 32) ||
+          !isHex(ack.signature, 64)
+        ) {
+          return report("MALFORMED_ACKNOWLEDGEMENT");
+        }
+      } catch {
+        return report("MALFORMED_ACKNOWLEDGEMENT");
+      }
+      if (ack.body.fingerprint !== fingerprint) {
+        return report("WRONG_ELECTION");
+      }
+      if (
+        !(await verifySignature(
+          manifest.authority.signing_key,
+          ack.signature,
+          ack.body,
+        ))
+      ) {
+        return report("INVALID_SIGNATURE");
+      }
+      const receipts = await Promise.all(
+        board.rows.map((row) => receipt(fingerprint, row)),
+      );
+      if (!receipts.includes(ack.body.receipt)) {
+        return report("BALLOT_MISSING");
+      }
+      steps.push({
+        label: "Signed acknowledgement and ballot inclusion",
+        status: "valid",
+      });
+    }
+    return report("SUCCESS", passed ? "pass" : "fail");
+  } catch {
+    return report("INVALID_ELECTION_RECORD");
+  }
+}
+
+export async function downloadFundingVote(vote: FundingVote) {
+  const files = await Promise.all(
+    protocolFiles.map(async (name) => ({ name, data: await file(vote, name) })),
+  );
+  for (const { name, data } of files) {
+    const url = URL.createObjectURL(new Blob([data]));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+}

@@ -5,7 +5,7 @@ on:
   release:
     types: [created]
     tags:
-      - 'v*'
+      - "v*"
 
 jobs:
   test-unit:
@@ -88,10 +88,14 @@ jobs:
             dist_ui/
 
       - name: Clean and run QA build
-        run: sudo rm -rf dist/ && sudo rm -rf dist_ui/ && make build
+        run: |
+          sudo rm -rf dist/ dist_ui/
+          make build_funding_vote
+          make build
         env:
           HUSKY: "0"
           VITE_RUN_ENVIRONMENT: dev
+          VITE_FUNDING_VOTE_ENABLED: "true"
           RunEnvironment: dev
 
       - name: Upload Build files
@@ -229,8 +233,8 @@ jobs:
           node-version: 24.x
       - uses: actions/setup-java@v5.2.0
         with:
-          distribution: 'adopt'
-          java-version: '25'
+          distribution: "adopt"
+          java-version: "25"
       - name: Download Build files
         uses: actions/download-artifact@v8
         with:

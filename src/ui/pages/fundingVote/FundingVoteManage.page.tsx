@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from "react";
+import type { OrganizationId } from "@acm-uiuc/js-shared";
 import {
+  Accordion,
   Alert,
   Button,
   Container,
@@ -7,17 +9,20 @@ import {
   Loader,
   Modal,
   Stack,
+  Select,
   Text,
+  Checkbox,
+  NumberInput,
+  TextInput,
   Title,
 } from "@mantine/core";
 import { IconAlertCircle, IconEye } from "@tabler/icons-react";
 import { useNavigate } from "react-router-dom";
 import { AuthGuard } from "@ui/components/AuthGuard";
-import { useAuth } from "@ui/components/AuthContext";
 import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
 import { fundingVoteManagerRoles } from "./config";
 import { useFundingVoteApi } from "./useFundingVoteApi";
-import { FundingVote, FundingVoteApi } from "./types";
+import { FundingVote } from "./types";
 import {
   errorMessage,
   formatCents,
@@ -26,18 +31,26 @@ import {
   StatusBadge,
 } from "./shared";
 
-type PendingAction = FundingVote | null;
-
-export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
-  api: injectedApi,
-}) => {
+export const FundingVoteManagePage: React.FC = () => {
   const navigate = useNavigate();
-  const { userData } = useAuth();
-  const api = useFundingVoteApi(userData?.email, injectedApi);
+  const api = useFundingVoteApi();
   const [votes, setVotes] = useState<FundingVote[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [pending, setPending] = useState<PendingAction>(null);
+  const [pending, setPending] = useState<FundingVote | null>(null);
   const [working, setWorking] = useState(false);
+  const [resetVote, setResetVote] = useState<FundingVote | null>(null);
+  const [resetOrg, setResetOrg] = useState<OrganizationId | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [restartingVote, setRestartingVote] = useState<FundingVote | null>(
+    null,
+  );
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [requestId, setRequestId] = useState("");
+  const [numerator, setNumerator] = useState<number | string>(1);
+  const [denominator, setDenominator] = useState<number | string>(2);
+  const [deadline, setDeadline] = useState("");
+  const [inclusive, setInclusive] = useState(false);
+  const [zeroPass, setZeroPass] = useState(false);
 
   const load = async () => {
     try {
@@ -48,8 +61,63 @@ export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
   };
 
   useEffect(() => {
-    load();
+    void load();
+    const timer = setInterval(load, 10_000);
+    return () => clearInterval(timer);
   }, [api]);
+
+  const openCreation = (previous: FundingVote | null = null) => {
+    setRestartingVote(previous);
+    setRequestId("");
+    setNumerator(1);
+    setDenominator(2);
+    setDeadline("");
+    setInclusive(false);
+    setZeroPass(false);
+    setCreateError(null);
+    setCreating(true);
+  };
+
+  const create = async () => {
+    setWorking(true);
+    setCreateError(null);
+    try {
+      const cutoff = deadline ? new Date(deadline).toISOString() : null;
+      if (restartingVote) {
+        await api.restartVote(restartingVote.voteId, cutoff);
+      } else {
+        await api.createFromRequest(
+          requestId.trim(),
+          {
+            numerator: Number(numerator),
+            denominator: Number(denominator),
+            inclusive,
+            zeroPass,
+          },
+          cutoff,
+        );
+      }
+      setCreating(false);
+      await load();
+    } catch (error) {
+      setCreateError(errorMessage(error));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const open = async (id: string) => {
+    setWorking(true);
+    setError(null);
+    try {
+      await api.openVote(id);
+      await load();
+    } catch (error) {
+      setError(errorMessage(error));
+    } finally {
+      setWorking(false);
+    }
+  };
 
   const runPending = async () => {
     if (!pending) {
@@ -58,12 +126,7 @@ export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
     setWorking(true);
     setError(null);
     try {
-      // Ending a vote freezes the ballots, then counts them and publishes the result.
-      // (A vote can be "closed" but uncounted only if a previous attempt failed partway.)
-      if (pending.stage === "open") {
-        await api.closeVote(pending.voteId);
-      }
-      await api.tallyVote(pending.voteId);
+      await api.closeVote(pending.voteId);
       await load();
     } catch (e) {
       setError(errorMessage(e));
@@ -72,6 +135,26 @@ export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
       setWorking(false);
     }
   };
+
+  const resetRegistration = async () => {
+    if (!resetVote || !resetOrg) {
+      return;
+    }
+    setWorking(true);
+    setError(null);
+    try {
+      await api.resetRegistration(resetVote.voteId, resetOrg);
+      setResetVote(null);
+      setResetOrg(null);
+      await load();
+    } catch (error) {
+      setError(errorMessage(error));
+    } finally {
+      setWorking(false);
+    }
+  };
+
+  const restartedIds = new Set(votes?.map((vote) => vote.restartedFrom));
 
   const columns: Column<FundingVote>[] = [
     {
@@ -116,8 +199,45 @@ export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
       hideMobileLabel: true,
       render: (vote) => (
         <Group gap="xs" wrap="nowrap">
-          {vote.stage !== "tallied" && (
-            <Button size="xs" color="red" onClick={() => setPending(vote)}>
+          {(vote.stage === "registration" || vote.stage === "preparing") && (
+            <Button
+              size="xs"
+              disabled={working}
+              onClick={() => void open(vote.voteId)}
+            >
+              {vote.stage === "registration"
+                ? "Open Voting"
+                : "Retry Preparation"}
+            </Button>
+          )}
+          {vote.stage === "registration" && (
+            <Button
+              size="xs"
+              variant="default"
+              onClick={() => {
+                setResetOrg(null);
+                setResetVote(vote);
+              }}
+            >
+              Reset Credential
+            </Button>
+          )}
+          {vote.stage === "expired" && !restartedIds.has(vote.voteId) && (
+            <Button
+              size="xs"
+              disabled={working}
+              onClick={() => openCreation(vote)}
+            >
+              Restart Vote
+            </Button>
+          )}
+          {(vote.stage === "open" || vote.stage === "closed") && (
+            <Button
+              size="xs"
+              color="red"
+              disabled={working}
+              onClick={() => setPending(vote)}
+            >
               End Voting
             </Button>
           )}
@@ -140,7 +260,12 @@ export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
       showSidebar
     >
       <Container fluid>
-        <Title>Manage Funding Votes</Title>
+        <Group justify="space-between">
+          <Title>Manage Funding Votes</Title>
+          <Button disabled={working} onClick={() => openCreation()}>
+            Create Vote
+          </Button>
+        </Group>
         <Text size="sm" c="dimmed">
           End voting on funding requests. Ending a vote counts the votes and
           publishes the result.
@@ -168,9 +293,118 @@ export const FundingVoteManagePage: React.FC<{ api?: FundingVoteApi }> = ({
         )}
 
         <Modal
+          opened={creating}
+          onClose={() => !working && setCreating(false)}
+          title={
+            restartingVote ? "Restart funding vote" : "Create funding vote"
+          }
+        >
+          <Stack>
+            {restartingVote ? (
+              <Text>
+                {restartingVote.title} will open a new registration.
+                Organizations must register again.
+              </Text>
+            ) : (
+              <TextInput
+                label="Funding request ID"
+                value={requestId}
+                onChange={(event) => setRequestId(event.currentTarget.value)}
+              />
+            )}
+            <TextInput
+              label="Cutoff (optional, local time)"
+              type="datetime-local"
+              value={deadline}
+              onChange={(event) => setDeadline(event.currentTarget.value)}
+            />
+            {!restartingVote && (
+              <Accordion variant="contained">
+                <Accordion.Item value="rule">
+                  <Accordion.Control>Passing rule</Accordion.Control>
+                  <Accordion.Panel>
+                    <Stack>
+                      <Group grow>
+                        <NumberInput
+                          label="Numerator"
+                          value={numerator}
+                          min={0}
+                          max={10000}
+                          allowDecimal={false}
+                          onChange={setNumerator}
+                        />
+                        <NumberInput
+                          label="Denominator"
+                          value={denominator}
+                          min={1}
+                          max={10000}
+                          allowDecimal={false}
+                          onChange={setDenominator}
+                        />
+                      </Group>
+                      <Checkbox
+                        label="Allow a tie at the threshold"
+                        checked={inclusive}
+                        onChange={(event) =>
+                          setInclusive(event.currentTarget.checked)
+                        }
+                      />
+                      <Checkbox
+                        label="Pass if all organizations abstain"
+                        checked={zeroPass}
+                        onChange={(event) =>
+                          setZeroPass(event.currentTarget.checked)
+                        }
+                      />
+                    </Stack>
+                  </Accordion.Panel>
+                </Accordion.Item>
+              </Accordion>
+            )}
+            {createError && <Alert color="red">{createError}</Alert>}
+            <Button
+              loading={working}
+              disabled={!restartingVote && (!requestId.trim() || !denominator)}
+              onClick={() => void create()}
+            >
+              Start Registration
+            </Button>
+          </Stack>
+        </Modal>
+
+        <Modal
+          opened={resetVote !== null}
+          onClose={() => !working && setResetVote(null)}
+          title="Reset a voting credential"
+        >
+          <Stack>
+            <Text>
+              The organization's representative can register again before voting
+              opens.
+            </Text>
+            <Select
+              label="Organization"
+              data={resetVote?.organizations.map((org) => ({
+                value: org,
+                label: orgName(org),
+              }))}
+              value={resetOrg}
+              onChange={(value) => setResetOrg(value as OrganizationId | null)}
+            />
+            <Button
+              disabled={!resetOrg}
+              loading={working}
+              onClick={() => void resetRegistration()}
+            >
+              Reset Credential
+            </Button>
+          </Stack>
+        </Modal>
+
+        <Modal
           opened={pending !== null}
           onClose={() => !working && setPending(null)}
-          title={<Title order={4}>End voting?</Title>}
+          title="End voting?"
           centered
         >
           <Stack>

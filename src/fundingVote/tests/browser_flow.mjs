@@ -1,0 +1,248 @@
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  hasPendingBallot,
+  localBallots,
+  prepareCredential,
+  recoverBallot,
+  submitBallot,
+  verifyFundingVote,
+} from "../../ui/pages/fundingVote/ballotClient.ts";
+
+const testDirectory = await mkdtemp(
+  path.join(os.tmpdir(), "funding-vote-browser-"),
+);
+const root = fileURLToPath(new URL("../", import.meta.url));
+const wasmPath = process.env.VOTE_TEST_WASM;
+const nativeBinary =
+  process.env.FUNDING_VOTE_NATIVE_BINARY ??
+  path.join(root, "build/voting-core");
+const localAuthorityUrl = "http://127.0.0.1:8790/";
+const liveAuthorityUrl = process.env.VOTE_TEST_AUTHORITY_URL;
+const queueUrl = process.env.VOTE_TEST_QUEUE_URL;
+const simulatedStorage = "https://voting-files.example.test";
+const useSimulatedStorage = process.env.VOTE_TEST_MOCK_S3 === "true";
+let lostAcknowledgement;
+
+function run(command, args, input, env = process.env) {
+  const result = spawnSync(command, args, {
+    cwd: root,
+    env,
+    input: JSON.stringify(input),
+    encoding: "utf8",
+    maxBuffer: 12_000_000,
+  });
+  if (result.status !== 0) {
+    throw new Error(
+      result.stderr || result.error?.message || command + " failed",
+    );
+  }
+  return result.stdout;
+}
+
+function dispatch(request) {
+  return JSON.parse(
+    run(
+      process.env.VOTE_TEST_PYTHON ?? "python3",
+      ["tests/browser_driver.py"],
+      request,
+      {
+        ...process.env,
+        CARGO_NET_OFFLINE: "true",
+        FUNDING_VOTE_NATIVE_BINARY: nativeBinary,
+        VOTE_LOCAL_DATA: testDirectory,
+      },
+    ),
+  );
+}
+
+function lifecycle(command) {
+  if (!liveAuthorityUrl) {
+    dispatch({ command });
+    return;
+  }
+  assert.ok(
+    queueUrl,
+    "VOTE_TEST_QUEUE_URL is required for a deployed authority",
+  );
+  run(
+    "aws",
+    [
+      "sqs",
+      "send-message",
+      "--queue-url",
+      queueUrl,
+      "--message-body",
+      JSON.stringify(command),
+    ],
+    null,
+  );
+}
+
+const hostFetch = globalThis.fetch;
+globalThis.fetch = async (address, options = {}) => {
+  if (address === "/funding-vote/voting_engine.wasm") {
+    return new Response(await readFile(wasmPath));
+  }
+  const url = new URL(address);
+  if (options.method === "POST") {
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    assert.equal(new Headers(options.headers).has("Authorization"), false);
+  }
+  if (liveAuthorityUrl) {
+    return hostFetch(address, options);
+  }
+  if (useSimulatedStorage && url.origin === simulatedStorage) {
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.referrerPolicy, "no-referrer");
+    assert.equal(options.redirect, "error");
+  } else {
+    assert.equal(url.origin, new URL(localAuthorityUrl).origin);
+    if (useSimulatedStorage && url.pathname.includes("/files/")) {
+      assert.equal(url.searchParams.get("direct"), "1");
+      return new Response(
+        JSON.stringify({ url: `${simulatedStorage}${url.pathname}` }),
+        {
+          headers: {
+            "Content-Type": "application/vnd.acm.funding-vote-link+json",
+          },
+        },
+      );
+    }
+  }
+  const [status, headers, body] = dispatch({
+    method: options.method ?? "GET",
+    path: url.pathname + url.search,
+    body: options.body,
+  });
+  const response = new Response(Buffer.from(body, "base64"), {
+    status,
+    headers,
+  });
+  if (options.method === "POST" && status === 200 && !lostAcknowledgement) {
+    lostAcknowledgement = await response.json();
+    throw new Error("Receipt response was lost");
+  }
+  return response;
+};
+
+const stored = new Map();
+Object.defineProperty(globalThis, "localStorage", {
+  value: {
+    getItem: (key) => stored.get(key) ?? null,
+    setItem: (key, value) => stored.set(key, value),
+  },
+});
+Object.defineProperty(globalThis, "navigator", {
+  value: { locks: { request: async (_key, work) => work() } },
+});
+
+globalThis.Worker = class {
+  constructor(url) {
+    if (wasmPath) {
+      globalThis.self = { postMessage: (data) => this.onmessage({ data }) };
+      this.ready = import(url.href);
+    }
+  }
+
+  async postMessage(data) {
+    try {
+      if (this.ready) {
+        await this.ready;
+        await self.onmessage({ data });
+      } else {
+        const outcome = JSON.parse(run(nativeBinary, [], data.input));
+        this.onmessage({ data: { id: data.id, value: outcome } });
+      }
+    } catch (error) {
+      this.onmessage({ data: { id: data.id, error: error.message } });
+    }
+  }
+};
+
+async function status(id, phase) {
+  const url = new URL(`elections/${id}`, liveAuthorityUrl ?? localAuthorityUrl);
+  for (let attempt = 0; attempt < 90; attempt++) {
+    const response = await fetch(url);
+    if (response.ok) {
+      const state = await response.json();
+      if (state.phase === phase) {
+        return state;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error(`The election never reached ${phase}.`);
+}
+
+try {
+  const voteId = randomUUID();
+  const org = "S01";
+  const commitment = await prepareCredential(voteId, org);
+  const binding = "f1".repeat(32);
+  lifecycle({
+    action: "prepare",
+    id: voteId,
+    request: {
+      title: "Browser interoperability test",
+      roster_size: 3,
+      commitments: [commitment],
+      deadline: null,
+      rule: {
+        numerator: 1,
+        denominator: 2,
+        inclusive: false,
+        zero_pass: false,
+      },
+      binding,
+    },
+  });
+
+  const open = await status(voteId, "open");
+  const vote = {
+    voteId,
+    fingerprint: open.fingerprint,
+    authorityUrl: liveAuthorityUrl ?? localAuthorityUrl,
+    proposalBinding: binding,
+  };
+  await assert.rejects(recoverBallot(vote, org), /no saved ballot/);
+  let expectedAcknowledgement;
+  if (liveAuthorityUrl) {
+    const ballot = await submitBallot(vote, org, "yes");
+    expectedAcknowledgement = ballot.acknowledgement;
+  } else {
+    await assert.rejects(submitBallot(vote, org, "yes"), /response was lost/);
+    assert.equal(localBallots(voteId, [org]).length, 0);
+    assert.equal(hasPendingBallot(vote, org), true);
+    expectedAcknowledgement = lostAcknowledgement;
+  }
+  await assert.rejects(submitBallot(vote, org, "no"), /exact ballot/);
+
+  lifecycle({ action: "close", id: voteId });
+  const tallied = await status(voteId, "tallied");
+  assert.equal(tallied.outcome, "pass");
+  const ballot = await recoverBallot(vote, org);
+  assert.deepEqual(ballot.acknowledgement, expectedAcknowledgement);
+  assert.equal(localBallots(voteId, [org])[0].receipt, ballot.receipt);
+  const receipt = JSON.stringify(ballot.acknowledgement);
+  const report = await verifyFundingVote(vote, vote.fingerprint, receipt);
+  assert.equal(report.status, "SUCCESS");
+  assert.equal(report.outcome, "pass");
+  assert.equal(report.checkedBallot, true);
+  assert.equal(
+    (await verifyFundingVote(vote, "00".repeat(32), receipt)).status,
+    "WRONG_FINGERPRINT",
+  );
+
+  console.log(
+    `Verified browser ballot and independent result using ${wasmPath ? "the Wasm engine" : "the native engine"} and ${liveAuthorityUrl ? "AWS QA" : "the local authority"}.`,
+  );
+} finally {
+  await rm(testDirectory, { recursive: true, force: true });
+}

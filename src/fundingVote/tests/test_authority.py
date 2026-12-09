@@ -1,0 +1,106 @@
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from authority import Authority, MissingElection
+from core import common, protocol
+from service import DOWNLOAD_LINK_TYPE, public_handler
+from store import LocalStore
+
+
+class AuthorityTests(unittest.TestCase):
+    def test_prepare_that_crosses_cutoff_reserves_an_expired_election(self):
+        with TemporaryDirectory() as temp:
+            authority = Authority(LocalStore(temp))
+            election = str(uuid4())
+            request = {"deadline": 1000}
+            with patch("authority.time.time", side_effect=[999, 1000]), patch.object(
+                authority, "_prepare_files", return_value=("a" * 64, {"public/election.json": "unpublished"})
+            ):
+                status = authority.prepare(election, request)
+            self.assertEqual(status, {"phase": "expired", "fingerprint": None, "outcome": None})
+            self.assertEqual(authority.prepare(election, request), status)
+            self.assertEqual(authority.close(election), status)
+            with self.assertRaises(MissingElection):
+                authority.file(election, "election.json")
+            with self.assertRaises(ValueError):
+                authority.submit(election, {})
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                authority.prepare(election, {"deadline": None})
+
+    def test_public_file_link_uses_a_fresh_download_without_redirect(self):
+        election = str(uuid4())
+        url = "https://votes.example.com/public.json?signature=fixture"
+        event = {
+            "requestContext": {"http": {"method": "GET"}},
+            "rawPath": f"/elections/{election}/files/election.json",
+            "rawQueryString": "direct=1",
+        }
+        with patch("service.authority") as create_authority:
+            files = create_authority.return_value.file
+            files.return_value = ("application/json", url, None)
+            reply = public_handler(event, None)
+            self.assertEqual(reply["statusCode"], 200)
+            self.assertEqual(reply["headers"]["Content-Type"], DOWNLOAD_LINK_TYPE)
+            self.assertEqual(common.loads(reply["body"]), {"url": url})
+            self.assertEqual(public_handler({**event, "rawQueryString": ""}, None)["statusCode"], 302)
+            files.assert_called_with(election, "election.json")
+
+    def test_real_receipt_missing_organization_and_one_public_snapshot(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp)
+            store = LocalStore(root / "store")
+            authority = Authority(store)
+            election = str(uuid4())
+            wallet = root / "wallet.json"
+            registration = root / "registration.json"
+            protocol.credential(wallet, registration, "Synthetic Organization")
+            setup = {
+                "commitments": [common.read(registration)["commitment"]],
+                "roster_size": 3,
+                "title": "QA funding request",
+                "deadline": None,
+                "rule": {"numerator": 1, "denominator": 2, "inclusive": False, "zero_pass": False},
+                "binding": "00" * 32,
+            }
+            status = authority.prepare(election, setup)
+            fp = status["fingerprint"]
+            self.assertEqual(authority.prepare(election, setup), status)
+            self.assertEqual(common.loads(authority.file(election, "election.json")[2])["proposal_sha256"], setup["binding"])
+            with self.assertRaises(MissingElection):
+                authority.file(election, "encoding.pk")
+            old_board = authority.file(election, "board.json")[2]
+            with authority.materialize(authority.require(election), (
+                "public/election.json", "public/capsule.bin", "public/board.json", "parameters/authorization.pk",
+            )) as client:
+                reference = protocol.cast(client, fp, wallet, "yes")
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                acks = list(executor.map(lambda _: authority.submit(election, reference), range(2)))
+            self.assertEqual(acks[0], acks[1])
+            self.assertEqual(authority.file(election, "board.json")[2], old_board)
+
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda _: authority.close(election), range(2)))
+            self.assertEqual(results[0], results[1])
+            self.assertEqual(results[0]["outcome"], "pass")
+            self.assertEqual(authority.submit(election, reference), acks[0])
+            public = root / "export"
+            public.mkdir()
+            for filename in common.FILES:
+                (public / filename).write_bytes(authority.file(election, filename)[2])
+            self.assertEqual(len(common.read(public / "board.json")["rows"]), 3)
+            self.assertTrue(protocol.verify(public, fp, receipts=[acks[0]["body"]["receipt"]]))
+
+    def test_compare_and_swap_rejects_stale_write(self):
+        with TemporaryDirectory() as temp:
+            store = LocalStore(temp)
+            vote_id = str(uuid4())
+            self.assertTrue(store.commit(vote_id, None, {"phase": "open"}))
+            self.assertFalse(store.commit(vote_id, None, {"phase": "open"}))
+            self.assertTrue(store.commit(vote_id, 0, {"phase": "closing"}))
+            self.assertFalse(store.commit(vote_id, 0, {"phase": "open"}))
+            self.assertEqual(store.read(vote_id)["phase"], "closing")

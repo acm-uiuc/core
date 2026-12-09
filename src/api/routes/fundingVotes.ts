@@ -1,0 +1,406 @@
+import type { OrganizationId } from "@acm-uiuc/js-shared";
+import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import type { FastifyPluginAsync } from "fastify";
+import type { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
+import { assertAuthenticated } from "api/authenticated.js";
+import { withRoles, withTags } from "api/components/index.js";
+import { getAccessibleFundingRequest } from "api/functions/fundingRequests.js";
+import { getAllVotingLeads } from "api/functions/organizations.js";
+import {
+  authorityStatus,
+  deadlinePassed,
+  fundingVoteIdFor,
+  getVoteAuthority,
+  listFundingVotes,
+  notifyFundingVote,
+  presentFundingVote,
+  readFundingVote,
+  saveFundingVote,
+  type StoredFundingVote,
+} from "api/functions/fundingVotes.js";
+import { UnauthorizedError } from "common/errors/index.js";
+import { AppRoles } from "common/roles.js";
+import { OrgUniqueId } from "common/types/generic.js";
+import {
+  fundingVoteCreate,
+  fundingVoteId,
+  fundingVoteRegistration,
+  maxVotingOrganizations,
+} from "common/types/fundingVote.js";
+
+const manager = AppRoles.FUNDING_VOTE_MANAGER;
+const schema = <T extends object>(roles: AppRoles[], fields: T) =>
+  withRoles(roles, withTags(["Funding Votes"], fields), {
+    disableApiKeyAuth: true,
+  });
+const email = (name: string) =>
+  (name.includes("@") ? name : `${name}@illinois.edu`).toLowerCase();
+
+const voteRoutes: FastifyPluginAsync = async (fastify) => {
+  if (!getVoteAuthority() || !process.env.FUNDING_VOTE_CORE_TABLE) {
+    return;
+  }
+  const router = fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>();
+  const db = fastify.dynamoClient;
+  const voteDb = process.env.FUNDING_VOTE_REGION
+    ? new DynamoDBClient({ region: process.env.FUNDING_VOTE_REGION })
+    : db;
+  if (voteDb !== db) {
+    fastify.addHook("onClose", () => {
+      voteDb.destroy();
+    });
+  }
+
+  const getLeads = () =>
+    getAllVotingLeads({ dynamoClient: db, logger: fastify.log });
+  const eligibleFor = (
+    vote: StoredFundingVote,
+    eligible: Set<OrganizationId>,
+  ) => vote.organizations.filter((org) => eligible.has(org));
+  const eligibleForUser = async (username: string) =>
+    new Set(
+      (await getLeads())
+        .filter((lead) => email(lead.username) === email(username))
+        .map((lead) => lead.orgId),
+    );
+
+  router.get(
+    "",
+    { schema: schema([], {}), onRequest: fastify.authorizeFromSchema },
+    assertAuthenticated(async (request, reply) => {
+      const [votes, eligible] = await Promise.all([
+        listFundingVotes(voteDb),
+        eligibleForUser(request.username),
+      ]);
+      const visible = votes.filter(
+        (vote) =>
+          request.userRoles.has(manager) ||
+          eligibleFor(vote, eligible).length > 0,
+      );
+      return reply.send(
+        await Promise.all(
+          visible.map((vote) =>
+            presentFundingVote(vote, eligibleFor(vote, eligible)),
+          ),
+        ),
+      );
+    }),
+  );
+
+  router.get(
+    "/:voteId",
+    {
+      schema: schema([], { params: fundingVoteId }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const [vote, eligible] = await Promise.all([
+        readFundingVote(voteDb, request.params.voteId),
+        eligibleForUser(request.username),
+      ]);
+      if (
+        !vote ||
+        (!request.userRoles.has(manager) &&
+          eligibleFor(vote, eligible).length === 0)
+      ) {
+        return reply.code(404).send({ message: "Vote not found." });
+      }
+      return reply.send(
+        await presentFundingVote(vote, eligibleFor(vote, eligible)),
+      );
+    }),
+  );
+
+  router.post(
+    "",
+    {
+      schema: schema([manager], { body: fundingVoteCreate }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const { requestId, rule, deadline } = request.body;
+      if (deadlinePassed(deadline)) {
+        return reply.code(400).send({ message: "Choose a future cutoff." });
+      }
+      const [fundingRequest, leads] = await Promise.all([
+        getAccessibleFundingRequest({
+          requestId,
+          username: request.username,
+          userRoles: new Set([
+            ...request.userRoles,
+            AppRoles.FUNDING_REQUEST_VIEW_ALL,
+          ]),
+          dynamoClient: db,
+          logger: request.log,
+          url: request.url,
+        }),
+        getLeads(),
+      ]);
+      if (
+        !fundingRequest.title.trim() ||
+        Buffer.byteLength(fundingRequest.title.trim()) > 256
+      ) {
+        return reply.code(409).send({
+          message: "The funding request title is too long for an election.",
+        });
+      }
+      const organizations = [
+        ...new Set(leads.map((lead) => lead.orgId)),
+      ].sort();
+      if (
+        organizations.length < 1 ||
+        organizations.length > maxVotingOrganizations
+      ) {
+        return reply.code(409).send({
+          message: "The eligible roster must contain 1–64 organizations.",
+        });
+      }
+      const requestVersion =
+        fundingRequest.updatedAt ?? fundingRequest.createdAt;
+      const vote: StoredFundingVote = {
+        voteId: fundingVoteIdFor(requestId, requestVersion),
+        requestId,
+        requestVersion,
+        title: fundingRequest.title,
+        description: fundingRequest.description,
+        amountCents: fundingRequest.requestedAmountCents,
+        requestingOrg: fundingRequest.orgId,
+        createdBy: request.username,
+        createdAt: new Date().toISOString(),
+        deadline,
+        rule,
+        organizations,
+        commitments: {},
+        revision: 0,
+        phase: "registration",
+      };
+      if (!(await saveFundingVote(voteDb, vote))) {
+        return reply.code(409).send({
+          message: "This funding request version already has a vote.",
+        });
+      }
+      return reply.code(201).send(await presentFundingVote(vote, []));
+    }),
+  );
+
+  router.put(
+    "/:voteId/registration",
+    {
+      schema: schema([], {
+        params: fundingVoteId,
+        body: fundingVoteRegistration,
+      }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const { orgId, commitment } = request.body;
+      const eligible = await eligibleForUser(request.username);
+      if (!eligible.has(orgId)) {
+        throw new UnauthorizedError({
+          message: "This account cannot represent the organization.",
+        });
+      }
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const vote = await readFundingVote(voteDb, request.params.voteId);
+        if (!vote || !vote.organizations.includes(orgId)) {
+          return reply.code(404).send({ message: "Vote not found." });
+        }
+        if (vote.commitments[orgId] === commitment) {
+          return reply.send(
+            await presentFundingVote(vote, eligibleFor(vote, eligible)),
+          );
+        }
+        if (
+          vote.phase !== "registration" ||
+          deadlinePassed(vote.deadline) ||
+          vote.commitments[orgId] ||
+          Object.values(vote.commitments).includes(commitment)
+        ) {
+          return reply.code(409).send({
+            message:
+              "The roster is locked or this credential has already been registered.",
+          });
+        }
+        const updated = {
+          ...vote,
+          revision: vote.revision + 1,
+          commitments: { ...vote.commitments, [orgId]: commitment },
+        };
+        if (await saveFundingVote(voteDb, updated, vote.revision)) {
+          return reply.send(
+            await presentFundingVote(updated, eligibleFor(updated, eligible)),
+          );
+        }
+      }
+      return reply
+        .code(409)
+        .send({ message: "Registration changed. Please retry." });
+    }),
+  );
+
+  router.delete(
+    "/:voteId/registration/:orgId",
+    {
+      schema: schema([manager], {
+        params: fundingVoteId.extend({ orgId: OrgUniqueId }),
+      }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const { voteId, orgId } = request.params;
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const vote = await readFundingVote(voteDb, voteId);
+        if (!vote || !vote.organizations.includes(orgId)) {
+          return reply.code(404).send({ message: "Vote not found." });
+        }
+        if (vote.phase !== "registration" || deadlinePassed(vote.deadline)) {
+          return reply
+            .code(409)
+            .send({ message: "The credential roster is locked." });
+        }
+        const commitments = { ...vote.commitments };
+        delete commitments[orgId];
+        const updated = { ...vote, commitments, revision: vote.revision + 1 };
+        if (await saveFundingVote(voteDb, updated, vote.revision)) {
+          const eligible = await eligibleForUser(request.username);
+          return reply.send(
+            await presentFundingVote(updated, eligibleFor(updated, eligible)),
+          );
+        }
+      }
+      return reply
+        .code(409)
+        .send({ message: "Registration changed. Please retry." });
+    }),
+  );
+
+  router.post(
+    "/:voteId/open",
+    {
+      schema: schema([manager], { params: fundingVoteId }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const vote = await readFundingVote(voteDb, request.params.voteId);
+        if (!vote) {
+          return reply.code(404).send({ message: "Vote not found." });
+        }
+        if (
+          vote.phase === "expired" ||
+          (vote.phase === "registration" && deadlinePassed(vote.deadline))
+        ) {
+          return reply
+            .code(409)
+            .send({ message: "The voting deadline has passed." });
+        }
+        const updated = {
+          ...vote,
+          phase: "preparing" as const,
+          revision: vote.revision + 1,
+        };
+        if (
+          vote.phase === "registration" &&
+          !(await saveFundingVote(voteDb, updated, vote.revision))
+        ) {
+          continue;
+        }
+        await notifyFundingVote(updated, "prepare");
+        return reply.code(202).send(await presentFundingVote(updated, []));
+      }
+      return reply
+        .code(409)
+        .send({ message: "The roster changed. Please retry." });
+    }),
+  );
+
+  router.post(
+    "/:voteId/restart",
+    {
+      schema: schema([manager], {
+        params: fundingVoteId,
+        body: fundingVoteCreate.pick({ deadline: true }),
+      }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const { deadline } = request.body;
+      if (deadlinePassed(deadline)) {
+        return reply.code(400).send({ message: "Choose a future cutoff." });
+      }
+      const { voteId } = request.params;
+      const nextId = fundingVoteIdFor(voteId, "funding-vote-restart-v1");
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const vote = await readFundingVote(voteDb, voteId);
+        if (!vote) {
+          return reply.code(404).send({ message: "Vote not found." });
+        }
+        if (vote.phase === "registration") {
+          if (!deadlinePassed(vote.deadline)) {
+            return reply
+              .code(409)
+              .send({ message: "Registration has not expired." });
+          }
+          const expired = {
+            ...vote,
+            phase: "expired" as const,
+            revision: vote.revision + 1,
+          };
+          if (!(await saveFundingVote(voteDb, expired, vote.revision))) {
+            continue;
+          }
+        } else if (
+          vote.phase === "preparing" &&
+          (await authorityStatus(vote))?.phase !== "expired"
+        ) {
+          return reply.code(409).send({
+            message: "Only a vote that expired before opening can restart.",
+          });
+        }
+        const next: StoredFundingVote = {
+          ...vote,
+          voteId: nextId,
+          restartedFrom: voteId,
+          createdBy: request.username,
+          createdAt: new Date().toISOString(),
+          deadline,
+          commitments: {},
+          revision: 0,
+          phase: "registration",
+        };
+        if (await saveFundingVote(voteDb, next)) {
+          return reply.code(201).send(await presentFundingVote(next, []));
+        }
+        const existing = await readFundingVote(voteDb, nextId);
+        if (existing) {
+          return reply.send(await presentFundingVote(existing, []));
+        }
+      }
+      return reply
+        .code(409)
+        .send({ message: "The vote changed. Please retry." });
+    }),
+  );
+
+  router.post(
+    "/:voteId/close",
+    {
+      schema: schema([manager], { params: fundingVoteId }),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const vote = await readFundingVote(voteDb, request.params.voteId);
+      if (!vote) {
+        return reply.code(404).send({ message: "Vote not found." });
+      }
+      const status = await authorityStatus(vote);
+      if (!status || status.phase === "expired") {
+        return reply.code(409).send({ message: "Voting has not opened." });
+      }
+      await notifyFundingVote(vote, "close");
+      return reply.code(202).send(await presentFundingVote(vote, []));
+    }),
+  );
+};
+
+export default voteRoutes;

@@ -11,11 +11,9 @@ import {
 import { IconAlertCircle, IconCircleCheck } from "@tabler/icons-react";
 import { useNavigate } from "react-router-dom";
 import { AuthGuard } from "@ui/components/AuthGuard";
-import { useAuth } from "@ui/components/AuthContext";
 import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
-import { eligibleOrgsFor } from "./config";
 import { useFundingVoteApi } from "./useFundingVoteApi";
-import { FundingVote, FundingVoteApi, MyBallot } from "./types";
+import { FundingVote } from "./types";
 import {
   errorMessage,
   formatCents,
@@ -24,7 +22,7 @@ import {
   StatusBadge,
 } from "./shared";
 
-type VoteState = "voted" | "needs-vote" | "missed" | "not-eligible";
+type VoteState = "voted" | "needs-vote" | "pending" | "missed" | "not-eligible";
 
 interface Row {
   vote: FundingVote;
@@ -34,16 +32,14 @@ interface Row {
 const stateOrder: Record<VoteState, number> = {
   "needs-vote": 0,
   voted: 1,
-  "not-eligible": 2,
-  missed: 3,
+  pending: 2,
+  "not-eligible": 3,
+  missed: 4,
 };
 
-export const FundingVoteListPage: React.FC<{ api?: FundingVoteApi }> = ({
-  api: injectedApi,
-}) => {
+export const FundingVoteListPage: React.FC = () => {
   const navigate = useNavigate();
-  const { orgRoles, userData } = useAuth();
-  const api = useFundingVoteApi(userData?.email, injectedApi);
+  const api = useFundingVoteApi();
   const [rows, setRows] = useState<Row[] | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -56,14 +52,18 @@ export const FundingVoteListPage: React.FC<{ api?: FundingVoteApi }> = ({
           votes.map((v) => api.getMyBallots(v.voteId)),
         );
         const result = votes.map((vote, i): Row => {
-          const eligible = eligibleOrgsFor(vote, orgRoles);
-          const mine: MyBallot[] = ballots[i].filter((b) =>
-            eligible.includes(b.orgId),
-          );
+          const eligible = vote.eligibleOrgs ?? [];
+          const mine = ballots[i].filter((b) => eligible.includes(b.orgId));
           let voteState: VoteState = "not-eligible";
           if (eligible.length > 0) {
             if (mine.length === eligible.length) {
               voteState = "voted";
+            } else if (
+              vote.stage === "registration" ||
+              vote.stage === "preparing" ||
+              vote.stage === "expired"
+            ) {
+              voteState = "pending";
             } else {
               voteState = vote.stage === "open" ? "needs-vote" : "missed";
             }
@@ -89,7 +89,7 @@ export const FundingVoteListPage: React.FC<{ api?: FundingVoteApi }> = ({
     return () => {
       cancelled = true;
     };
-  }, [api, orgRoles]);
+  }, [api]);
 
   const open = (row: Row) => navigate(`/fundingVote/${row.vote.voteId}`);
 
@@ -118,17 +118,19 @@ export const FundingVoteListPage: React.FC<{ api?: FundingVoteApi }> = ({
     {
       key: "closes",
       label: "Voting Closes",
-      render: ({ vote }) =>
-        vote.stage !== "open"
-          ? "Closed"
-          : vote.deadline
-            ? formatDateTime(vote.deadline)
-            : "When ended by an admin",
+      render: ({ vote }) => {
+        if (vote.stage === "closed" || vote.stage === "tallied") {
+          return "Closed";
+        }
+        return vote.deadline
+          ? formatDateTime(vote.deadline)
+          : "When ended by an admin";
+      },
     },
     {
       key: "yourVote",
       label: "Your Vote",
-      render: ({ voteState }) => {
+      render: ({ vote, voteState }) => {
         switch (voteState) {
           case "voted":
             return (
@@ -141,6 +143,14 @@ export const FundingVoteListPage: React.FC<{ api?: FundingVoteApi }> = ({
             return (
               <Text size="sm" fw={600} c="blue">
                 Not voted yet
+              </Text>
+            );
+          case "pending":
+            return (
+              <Text size="sm" c="dimmed">
+                {vote.stage === "expired"
+                  ? "Voting expired"
+                  : "Voting has not opened"}
               </Text>
             );
           case "missed":

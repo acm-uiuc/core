@@ -34,8 +34,6 @@ import {
 import { useNavigate, useParams } from "react-router-dom";
 import { OrganizationId } from "@acm-uiuc/js-shared";
 import { AuthGuard } from "@ui/components/AuthGuard";
-import { useAuth } from "@ui/components/AuthContext";
-import { eligibleOrgsFor } from "./config";
 import { useFundingVoteApi } from "./useFundingVoteApi";
 import {
   AuditReport,
@@ -58,7 +56,6 @@ import {
   orgName,
   parseProof,
   proofFilename,
-  publicRecordFilename,
   StatusBadge,
 } from "./shared";
 
@@ -75,7 +72,6 @@ export const makeProof = (
   kind: "acm-funding-vote-proof",
   voteId: vote.voteId,
   title: vote.title,
-  orgId: ballot.orgId,
   fingerprint: vote.fingerprint,
   acknowledgement: ballot.acknowledgement,
 });
@@ -86,10 +82,10 @@ interface VoteSectionProps {
   vote: FundingVote;
   api: FundingVoteApi;
   eligibleOrgs: OrganizationId[];
-  /** Ballots already cast for the user's organizations, by any of their leads. */
+  /** Acknowledgements for the user's organizations saved on this device. */
   myBallots: MyBallot[];
-  currentUser?: string;
   onBallotsChanged: (ballots: MyBallot[]) => void;
+  onVoteChanged: (vote: FundingVote) => void;
 }
 
 export const VoteSection: React.FC<VoteSectionProps> = ({
@@ -97,8 +93,8 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
   api,
   eligibleOrgs,
   myBallots,
-  currentUser,
   onBallotsChanged,
+  onVoteChanged,
 }) => {
   const [orgId, setOrgId] = useState<OrganizationId | null>(
     eligibleOrgs.find((o) => !myBallots.some((b) => b.orgId === o)) ??
@@ -109,7 +105,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  if (eligibleOrgs.length === 0) {
+  if (!orgId || !eligibleOrgs.includes(orgId)) {
     return (
       <Text c="dimmed">
         Only leads of the participating organizations can vote on this request.
@@ -119,18 +115,13 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
 
   const ballot = myBallots.find((b) => b.orgId === orgId);
 
-  const submit = async () => {
-    if (!orgId || !choice) {
-      return;
-    }
+  const saveBallot = async (send: () => Promise<MyBallot>) => {
     setSubmitting(true);
     setError(null);
     try {
-      const ballot = await api.castBallot(vote.voteId, orgId, choice);
+      const ballot = await send();
       onBallotsChanged([...myBallots, ballot]);
     } catch (e) {
-      // Another lead of the same org may have voted since this page loaded.
-      // If so, show their vote instead of an error.
       const latest = await api.getMyBallots(vote.voteId).catch(() => myBallots);
       if (latest.some((b) => b.orgId === orgId)) {
         onBallotsChanged(latest);
@@ -161,27 +152,14 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
 
       {ballot ? (
         <Stack gap="sm">
-          {ballot.submittedBy === currentUser ? (
-            <Alert
-              color="green"
-              icon={<IconCircleCheck />}
-              title="Your vote has been recorded"
-            >
-              You voted for {orgName(ballot.orgId)} on{" "}
-              {formatDateTime(ballot.submittedAt)}. Votes can't be changed.
-            </Alert>
-          ) : (
-            <Alert
-              color="blue"
-              icon={<IconCircleCheck />}
-              title="Already voted"
-            >
-              {orgName(ballot.orgId)} has already voted. Another lead (
-              {ballot.submittedBy}) voted for your organization on{" "}
-              {formatDateTime(ballot.submittedAt)}. Each organization gets one
-              vote, so you can't vote again.
-            </Alert>
-          )}
+          <Alert
+            color="green"
+            icon={<IconCircleCheck />}
+            title="Your vote has been recorded"
+          >
+            This device saved the receipt for {orgName(ballot.orgId)} on{" "}
+            {formatDateTime(ballot.submittedAt)}. Votes can't be changed.
+          </Alert>
           <Text size="sm">
             Download your organization's proof of vote and keep it. After the
             result is published, you can upload it here to check the vote was
@@ -199,17 +177,67 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
             </Button>
           </Group>
         </Stack>
+      ) : api.hasPendingBallot(vote, orgId) ? (
+        <Stack gap="sm">
+          <Text>
+            This device saved your confirmed ballot. Retry it to recover the
+            receipt.
+          </Text>
+          <Button
+            loading={submitting}
+            onClick={() =>
+              void saveBallot(() => api.recoverBallot(vote.voteId, orgId))
+            }
+          >
+            Recover Vote Receipt
+          </Button>
+          {error && <Alert color="red">{error}</Alert>}
+        </Stack>
+      ) : vote.stage === "registration" ? (
+        <Stack>
+          <Text>
+            Register the voting credential for your organization on this device
+            before voting opens.
+          </Text>
+          <Button
+            disabled={vote.registeredOrgs?.includes(orgId)}
+            loading={submitting}
+            onClick={async () => {
+              setError(null);
+              setSubmitting(true);
+              try {
+                onVoteChanged(await api.register(vote.voteId, orgId));
+              } catch (error) {
+                setError(errorMessage(error));
+              } finally {
+                setSubmitting(false);
+              }
+            }}
+          >
+            {vote.registeredOrgs?.includes(orgId)
+              ? "Credential registered"
+              : "Register this device"}
+          </Button>
+          {error && <Alert color="red">{error}</Alert>}
+        </Stack>
       ) : vote.stage !== "open" ? (
         <Text c="dimmed">
-          Voting has closed. {orgName(orgId!)} didn't vote, so it counted as
-          Abstain.
+          {vote.stage === "expired"
+            ? "This vote expired before it opened."
+            : vote.stage === "preparing"
+              ? "Voting is being prepared."
+              : "Voting has closed."}
+        </Text>
+      ) : !vote.registeredOrgs?.includes(orgId) ? (
+        <Text c="dimmed">
+          This organization has no credential registered for this vote.
         </Text>
       ) : (
         <Stack gap="sm">
           <Text fw={500}>
             {eligibleOrgs.length > 1
-              ? `How does ${orgName(orgId!)} vote?`
-              : `Your vote for ${orgName(orgId!)}:`}
+              ? `How does ${orgName(orgId)} vote?`
+              : `Your vote for ${orgName(orgId)}:`}
           </Text>
           <SimpleGrid cols={{ base: 1, xs: 3 }}>
             <Button
@@ -253,13 +281,13 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
       <Modal
         opened={choice !== null}
         onClose={() => !submitting && setChoice(null)}
-        title={<Title order={4}>Confirm your vote</Title>}
+        title="Confirm your vote"
         centered
       >
         <Stack>
           <Text size="lg">
             Vote <b>{choice ? choiceText[choice] : ""}</b> on "{vote.title}" for{" "}
-            {orgId ? orgName(orgId) : ""}?
+            {orgName(orgId)}?
           </Text>
           <Text size="sm" c="dimmed">
             You can't change your vote after submitting.
@@ -272,7 +300,15 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
             >
               Go back
             </Button>
-            <Button onClick={submit} loading={submitting}>
+            <Button
+              onClick={() =>
+                choice &&
+                void saveBallot(() =>
+                  api.castBallot(vote.voteId, orgId, choice),
+                )
+              }
+              loading={submitting}
+            >
               Submit vote
             </Button>
           </Group>
@@ -365,7 +401,9 @@ export const ResultSection: React.FC<{
       <Text c="dimmed">
         {vote.stage === "open"
           ? "The result will show here after voting closes."
-          : "Voting has closed. The result will show here once the votes are counted."}
+          : vote.stage === "expired"
+            ? "This vote expired before it opened."
+            : "The result will show here once voting is complete."}
       </Text>
     );
   }
@@ -482,10 +520,7 @@ export const ResultSection: React.FC<{
                   leftSection={<IconDownload size={16} />}
                   onClick={async () => {
                     try {
-                      downloadJson(
-                        publicRecordFilename(vote),
-                        await api.getPublicRecord(vote.voteId),
-                      );
+                      await api.downloadPublicRecord(vote.voteId);
                     } catch (e) {
                       setError(errorMessage(e));
                     }
@@ -504,13 +539,10 @@ export const ResultSection: React.FC<{
 
 /* ------------------------------ Page ------------------------------ */
 
-export const FundingVoteDetailPage: React.FC<{ api?: FundingVoteApi }> = ({
-  api: injectedApi,
-}) => {
+export const FundingVoteDetailPage: React.FC = () => {
   const { voteId } = useParams();
   const navigate = useNavigate();
-  const { orgRoles, userData } = useAuth();
-  const api = useFundingVoteApi(userData?.email, injectedApi);
+  const api = useFundingVoteApi();
   const [vote, setVote] = useState<FundingVote | null>(null);
   const [myBallots, setMyBallots] = useState<MyBallot[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -520,20 +552,27 @@ export const FundingVoteDetailPage: React.FC<{ api?: FundingVoteApi }> = ({
       return;
     }
     let cancelled = false;
-    Promise.all([api.getVote(voteId), api.getMyBallots(voteId)])
-      .then(([v, ballots]) => {
-        if (!cancelled) {
-          setVote(v);
-          setMyBallots(ballots);
-        }
-      })
-      .catch((e) => !cancelled && setError(errorMessage(e)));
+    const refresh = () =>
+      api
+        .getVote(voteId)
+        .then(async (v) => {
+          const ballots = await api.getMyBallots(voteId);
+          if (!cancelled) {
+            setVote(v);
+            setMyBallots(ballots);
+            setError(null);
+          }
+        })
+        .catch((e) => !cancelled && setError(errorMessage(e)));
+    void refresh();
+    const timer = setInterval(refresh, 10_000);
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
   }, [api, voteId]);
 
-  const eligibleOrgs = vote ? eligibleOrgsFor(vote, orgRoles) : [];
+  const eligibleOrgs = vote?.eligibleOrgs ?? [];
 
   return (
     <AuthGuard resourceDef={{ service: "core", validRoles: [] }} showSidebar>
@@ -573,7 +612,12 @@ export const FundingVoteDetailPage: React.FC<{ api?: FundingVoteApi }> = ({
                   ? vote.deadline
                     ? `Voting closes ${formatDateTime(vote.deadline)}.`
                     : "Voting is open until an admin closes it."
-                  : "Voting is closed."}{" "}
+                  : vote.stage === "expired"
+                    ? "Voting expired before opening."
+                    : vote.stage === "registration" ||
+                        vote.stage === "preparing"
+                      ? "Voting has not opened yet."
+                      : "Voting is closed."}{" "}
                 {describeRule(vote.rule)}
               </Text>
             </Stack>
@@ -583,13 +627,13 @@ export const FundingVoteDetailPage: React.FC<{ api?: FundingVoteApi }> = ({
                 Vote
               </Title>
               <VoteSection
-                key={vote.voteId}
+                key={`${vote.voteId}:${eligibleOrgs.join(",")}`}
                 vote={vote}
                 api={api}
                 eligibleOrgs={eligibleOrgs}
                 myBallots={myBallots}
-                currentUser={userData?.email}
                 onBallotsChanged={setMyBallots}
+                onVoteChanged={setVote}
               />
             </Card>
 
@@ -614,11 +658,13 @@ export const FundingVoteDetailPage: React.FC<{ api?: FundingVoteApi }> = ({
                       Created {formatDateTime(vote.createdAt)} by{" "}
                       {vote.createdBy}
                     </Text>
-                    <HashField
-                      label="Vote fingerprint"
-                      value={vote.fingerprint}
-                      description="A unique ID for this vote. Your proof of vote already includes it. If you aren't voting but want to verify the result later, copy it now."
-                    />
+                    {vote.fingerprint && (
+                      <HashField
+                        label="Vote fingerprint"
+                        value={vote.fingerprint}
+                        description="A unique ID for this vote. Your proof of vote already includes it. If you aren't voting but want to verify the result later, copy it now."
+                      />
+                    )}
                   </Stack>
                 </Accordion.Panel>
               </Accordion.Item>

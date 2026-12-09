@@ -105,6 +105,12 @@ module "certificateIssuer" {
   SecondaryRegions = toset(["us-west-2"])
 }
 
+module "funding_vote" {
+  source          = "../../modules/funding_vote"
+  name            = "${var.ProjectId}-vote"
+  browser_origins = ["https://${var.CorePublicDomain}", "http://localhost:5173", "http://127.0.0.1:5173"]
+}
+
 module "lambdas" {
   region                           = "us-east-2"
   source                           = "../../modules/lambdas"
@@ -115,7 +121,8 @@ module "lambdas" {
   PreviousOriginVerifyKeyExpiresAt = module.origin_verify.previous_invalid_time
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
-  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn }
+  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : module.funding_vote.core_policy }
+  AdditionalApiEnvironment         = module.funding_vote.core_environment
 }
 
 module "frontend" {
@@ -160,7 +167,8 @@ module "lambdas_usw2" {
   PreviousOriginVerifyKeyExpiresAt = module.origin_verify.previous_invalid_time
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
-  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn }
+  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : module.funding_vote.core_policy }
+  AdditionalApiEnvironment         = module.funding_vote.core_environment
 }
 
 module "sqs_queues_usw2" {
@@ -348,4 +356,12 @@ moved {
 moved {
   from = aws_dynamodb_table.cache
   to   = module.dynamo.aws_dynamodb_table.cache
+}
+
+output "funding_vote_intake_url" {
+  value = module.funding_vote.intake_url
+}
+
+output "funding_vote_jobs_queue_url" {
+  value = module.funding_vote.jobs_queue_url
 }
