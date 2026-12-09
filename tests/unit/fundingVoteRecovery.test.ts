@@ -115,7 +115,8 @@ test("rejects restarting a published election and requires a manager", async () 
     }),
   );
   expect((await restart()).statusCode).toBe(409);
-  expect((await restart(createJwt(undefined, ["1"]))).statusCode).toBe(403);
+  const voter = createJwt(undefined, ["1"], "voter@example.test");
+  expect((await restart(voter)).statusCode).toBe(403);
   expect(records.size).toBe(1);
 });
 

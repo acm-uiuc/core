@@ -9,8 +9,8 @@ import tempfile
 
 FILES=('election.json','capsule.bin','board.json','result.json')
 NATIVE_SLOT=('slot','choice_commits')
-AUTH=('nullifier','c1','c2','authorization_proof')
-ROW=('slot',*AUTH,'input_labels','encoding_proof')
+BALLOT_FIELDS=('nullifier','c1','c2','authorization_proof')
+ROW=('slot',*BALLOT_FIELDS,'input_labels','encoding_proof')
 NATIVE_STATEMENT='acm-voting-private-input-v4'
 MAX_FILE=128_000_000
 MAX_CAPSULE=3_000_000
@@ -36,6 +36,17 @@ def loads(raw):
     return json.loads(raw,object_pairs_hook=pairs,parse_constant=invalid)
 
 
+def child_path(directory, *parts):
+    """Resolve an internal file path and keep it inside its storage directory."""
+    root = Path(directory)
+    if any(Path(part).is_absolute() for part in parts):
+        raise ValueError('expected a relative storage path')
+    path = root.joinpath(*parts)
+    if root.resolve() not in path.resolve().parents:
+        raise ValueError('file is outside the storage directory')
+    return path
+
+
 def read(path):
     path=Path(path);require(path.stat().st_size<=MAX_FILE,'file too large');return loads(path.read_bytes())
 
@@ -54,7 +65,7 @@ def write(path,value,private=False,replace=False):
 
 @contextmanager
 def lock(folder):
-    path=Path(folder)/'.lock';path.parent.mkdir(parents=True,exist_ok=True)
+    path=child_path(folder, '.lock');path.parent.mkdir(parents=True,exist_ok=True)
     with path.open('a+b') as f:
         fcntl.flock(f,fcntl.LOCK_EX)
         try:yield
@@ -62,7 +73,7 @@ def lock(folder):
 
 
 def public_dir(root):
-    root=Path(root);return root/'public' if (root/'public').is_dir() else root
+    root=Path(root);public=child_path(root, 'public');return public if public.is_dir() else root
 
 
 def receipt(fingerprint,ballot):

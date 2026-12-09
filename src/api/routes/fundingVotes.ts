@@ -18,6 +18,7 @@ import {
   saveFundingVote,
   type StoredFundingVote,
 } from "api/functions/fundingVotes.js";
+import rateLimiter from "api/plugins/rateLimiter.js";
 import { UnauthorizedError } from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import { OrgUniqueId } from "common/types/generic.js";
@@ -40,14 +41,20 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
   if (!getVoteAuthority() || !process.env.FUNDING_VOTE_CORE_TABLE) {
     return;
   }
+  await fastify.register(rateLimiter, {
+    limit: 20,
+    duration: 30,
+    rateLimitIdentifier: "fundingVotes",
+  });
   const router = fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>();
   const db = fastify.dynamoClient;
   const voteDb = process.env.FUNDING_VOTE_REGION
     ? new DynamoDBClient({ region: process.env.FUNDING_VOTE_REGION })
     : db;
   if (voteDb !== db) {
-    fastify.addHook("onClose", () => {
+    fastify.addHook("onClose", (_instance, done) => {
       voteDb.destroy();
+      done();
     });
   }
 
@@ -144,9 +151,9 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
           message: "The funding request title is too long for an election.",
         });
       }
-      const organizations = [
-        ...new Set(leads.map((lead) => lead.orgId)),
-      ].sort();
+      const organizations = [...new Set(leads.map((lead) => lead.orgId))].sort(
+        (first, second) => first.localeCompare(second, "en"),
+      );
       if (
         organizations.length < 1 ||
         organizations.length > maxVotingOrganizations

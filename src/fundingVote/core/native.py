@@ -33,7 +33,7 @@ def build():
         if result.returncode:raise RuntimeError(result.stderr.strip() or 'Rust build failed')
         fd,name=tempfile.mkstemp(prefix='.compile-',dir=folder);os.close(fd)
         try:
-            shutil.copyfile(folder/'cargo/release/voting-core',name);os.chmod(name,0o755)
+            shutil.copyfile(folder/'cargo/release/voting-core',name);os.chmod(name,0o700)
             os.replace(name,binary);marker.write_text(digest)
         finally:
             if os.path.exists(name):os.unlink(name)

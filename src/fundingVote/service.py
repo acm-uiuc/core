@@ -12,6 +12,13 @@ from store import AwsStore, LocalStore
 
 MAX_REQUEST = 24_576
 DOWNLOAD_LINK_TYPE = "application/vnd.acm.funding-vote-link+json"
+NOT_FOUND = "not found"
+RESPONSE_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "X-Content-Type-Options": "nosniff",
+}
+RESPONSE_TYPES = frozenset(("application/json", "application/octet-stream", DOWNLOAD_LINK_TYPE))
 
 
 @lru_cache
@@ -21,15 +28,38 @@ def authority():
     return Authority(LocalStore(os.getenv("VOTE_LOCAL_DATA", ".local-votes")))
 
 
-def respond(code, value, **headers):
-    return code, {"Content-Type": "application/json", "Cache-Control": "no-store", **headers}, common.canonical(value)
+def respond(code, value, content_type="application/json"):
+    return code, {**RESPONSE_HEADERS, "Content-Type": content_type}, common.canonical(value)
+
+
+def checked_url(value, schemes):
+    if any(not 33 <= ord(character) <= 126 for character in value):
+        raise ValueError("invalid URL characters")
+    url = urlsplit(value)
+    if url.scheme not in schemes or not url.hostname or url.username is not None:
+        raise ValueError("invalid URL")
+    return url
+
+
+def configured_origins(value):
+    origins = {}
+    for origin in value.split(","):
+        if not origin:
+            continue
+        url = checked_url(origin, ("https", "http"))
+        if origin != f"{url.scheme}://{url.netloc}":
+            raise ValueError("expected an origin without a path or query")
+        if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
+            raise ValueError("local development requires a loopback HTTP origin")
+        origins[origin] = origin
+    return origins
 
 
 def endpoint(method, path, body=b""):
     address = urlsplit(path)
     pieces = address.path.strip("/").split("/")
     if len(pieces) < 2 or pieces[0] != "elections":
-        return respond(404, {"error": "not found"})
+        return respond(404, {"error": NOT_FOUND})
     engine = authority()
     election = pieces[1]
     try:
@@ -38,17 +68,20 @@ def endpoint(method, path, body=b""):
         if method == "GET" and len(pieces) == 4 and pieces[2] == "files":
             content_type, url, data = engine.file(election, pieces[3])
             if url:
+                checked_url(url, ("https",))
                 if parse_qs(address.query).get("direct") == ["1"]:
-                    return 200, {"Content-Type": DOWNLOAD_LINK_TYPE, "Cache-Control": "no-store"}, common.canonical({"url": url})
-                return 302, {"Location": url, "Cache-Control": "no-store"}, b""
-            return 200, {"Content-Type": content_type, "Cache-Control": "no-store"}, data
+                    return respond(200, {"url": url}, DOWNLOAD_LINK_TYPE)
+                return 302, {**RESPONSE_HEADERS, "Location": url}, b""
+            if content_type not in RESPONSE_TYPES:
+                raise ValueError("unexpected file type")
+            return 200, {**RESPONSE_HEADERS, "Content-Type": content_type}, data
         if method == "POST" and pieces[2:] == ["ballots"]:
             if len(body) > MAX_REQUEST:
                 return respond(413, {"error": "ballot is too large"})
             return respond(200, engine.submit(election, common.loads(body)))
-        return respond(404, {"error": "not found"})
+        return respond(404, {"error": NOT_FOUND})
     except MissingElection:
-        return respond(404, {"error": "not found"})
+        return respond(404, {"error": NOT_FOUND})
     except RetryElection:
         return respond(503, {"error": "retry the same sealed ballot"})
     except ValueError:
@@ -112,9 +145,9 @@ def local_server():
     from sys import stderr
 
     token = os.environ["VOTE_LOCAL_CONTROL_TOKEN"]
-    origins = set(os.getenv(
+    origins = configured_origins(os.getenv(
         "VOTE_LOCAL_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-    ).split(","))
+    ))
     control = ThreadPoolExecutor(max_workers=2)
 
     def run_job(command):
@@ -137,14 +170,20 @@ def local_server():
 
         def answer(self, code, headers, data):
             self.send_response(code)
-            origin = self.headers.get("Origin")
-            if origin in origins:
+            origin = origins.get(self.headers.get("Origin"))
+            if origin is not None:
                 self.send_header("Access-Control-Allow-Origin", origin)
                 self.send_header("Vary", "Origin")
                 self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            for name, value in headers.items():
-                self.send_header(name, str(value))
+            for name, value in RESPONSE_HEADERS.items():
+                self.send_header(name, value)
+            content_type = headers.get("Content-Type")
+            if content_type in RESPONSE_TYPES:
+                self.send_header("Content-Type", content_type)
+            location = headers.get("Location")
+            if location is not None:
+                self.send_header("Location", checked_url(location, ("https",)).geturl())
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -156,7 +195,11 @@ def local_server():
             self.answer(*endpoint("GET", self.path))
 
         def do_POST(self):
-            length = int(self.headers.get("Content-Length", "0"))
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                self.answer(*respond(400, {"error": "invalid content length"}))
+                return
             if not 0 <= length <= MAX_REQUEST:
                 self.answer(*respond(413, {"error": "body is too large"}))
                 return

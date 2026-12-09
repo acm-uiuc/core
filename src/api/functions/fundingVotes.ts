@@ -200,7 +200,9 @@ export async function notifyFundingVote(
           request: {
             title: vote.title,
             roster_size: vote.organizations.length,
-            commitments: Object.values(vote.commitments).sort(),
+            commitments: Object.values(vote.commitments).sort((first, second) =>
+              first.localeCompare(second, "en"),
+            ),
             deadline: vote.deadline
               ? Math.floor(Date.parse(vote.deadline) / 1000)
               : null,

@@ -10,8 +10,8 @@ import secrets
 import time
 
 from . import native, sealing
-from .common import (canonical,digest,require,exact,integer,loads,read,write,lock,public_dir,
-                     receipt,unhex,xor,FILES,AUTH,ROW,NATIVE_SLOT,NATIVE_STATEMENT,MAX_FILE,MAX_CAPSULE,MAX_ORGANIZATIONS)
+from .common import (canonical,digest,require,exact,integer,loads,read,write,lock,public_dir,child_path,
+                     receipt,unhex,xor,FILES,BALLOT_FIELDS,ROW,NATIVE_SLOT,NATIVE_STATEMENT,MAX_FILE,MAX_CAPSULE,MAX_ORGANIZATIONS)
 SCHEME='bhr12-four-row-hmac-sha256-255-v1'
 
 PROTOCOL='acm-voting-private-participation-v5'
@@ -84,24 +84,24 @@ def setup(root,registrations,rule=None,title='Anonymous threshold vote',deadline
         unhex(binding,32);manifest['proposal_sha256']=binding
     fp=digest(manifest)
     require(accepting(manifest),'setup exceeded the deadline; use a later end time')
-    root.mkdir();(root/'public').mkdir();(root/'parameters').mkdir();folder=root/'authority';folder.mkdir(mode=0o700)
-    for name,key in keys.items():(root/'parameters'/f'{name}.pk').write_bytes(key)
-    (root/'public/capsule.bin').write_bytes(cipher)
+    root.mkdir();(child_path(root, 'public')).mkdir();(child_path(root, 'parameters')).mkdir();folder=child_path(root, 'authority');folder.mkdir(mode=0o700)
+    for name,key in keys.items():(child_path(root, 'parameters', f'{name}.pk')).write_bytes(key)
+    (child_path(root, 'public', 'capsule.bin')).write_bytes(cipher)
     secret_body={'fingerprint':fp,'pad':pad.hex(),'tables':generated['tables'],'defaults':generated['defaults']}
     # Default authorization secret/nonces are never persisted. Only preproved
     # abstention templates and the receiver's committed encoding table remain.
-    durable(folder/'secrets.json',{**private,'material':signed(private['signing_key'],secret_body)},private=True)
+    durable(child_path(folder, 'secrets.json'),{**private,'material':signed(private['signing_key'],secret_body)},private=True)
     board=signed(private['signing_key'],open_body(fp))
     state=signed(private['signing_key'],{'fingerprint':fp,'phase':'open','sequence':0,'entries':[],'board':None})
-    durable(folder/'state.json',state,True);durable(folder/'checkpoint.json',state,True)
-    durable(root/'public/board.json',board)
+    durable(child_path(folder, 'state.json'),state,True);durable(child_path(folder, 'checkpoint.json'),state,True)
+    durable(child_path(root, 'public', 'board.json'),board)
     # Manifest last: an interrupted setup is incomplete, never an open election.
-    durable(root/'public/election.json',manifest)
+    durable(child_path(root, 'public', 'election.json'),manifest)
     return {'fingerprint':fp,'participants':len(roster),'constraints':generated['constraints']}
 
 
 def load_election(root,fingerprint):
-    pub=public_dir(root);m=read(pub/'election.json');unhex(fingerprint,32)
+    pub=public_dir(root);m=read(child_path(pub, 'election.json'));unhex(fingerprint,32)
     exact(m,('protocol','scheme','policy','spec','slots','default_authorization_commitment','authorization_vk','encoding_vk',
              'proving_key_sha256','capsule_sha256','capsule_bytes','pad_sha256','authority','deadline',
              *(['proposal_sha256'] if 'proposal_sha256' in m else [])))
@@ -131,13 +131,13 @@ def load_election(root,fingerprint):
     integer(m['capsule_bytes'],1,MAX_CAPSULE)
     if m['deadline'] is not None:integer(m['deadline'],1,253402300799)
     exact(m['authority'],('signing_key','intake_key'));unhex(m['authority']['signing_key'],32);sealing.public_key(m['authority']['intake_key'])
-    require((pub/'capsule.bin').stat().st_size==m['capsule_bytes'],'wrong capsule size')
-    require(sha256((pub/'capsule.bin').read_bytes()).hexdigest()==m['capsule_sha256'],'capsule changed')
+    require((child_path(pub, 'capsule.bin')).stat().st_size==m['capsule_bytes'],'wrong capsule size')
+    require(sha256((child_path(pub, 'capsule.bin')).read_bytes()).hexdigest()==m['capsule_sha256'],'capsule changed')
     return pub,m
 
 
 def check_authorized(b):
-    exact(b,AUTH)
+    exact(b,BALLOT_FIELDS)
     for k in ('nullifier','c1','c2'):unhex(b[k],32)
     unhex(b['authorization_proof'],192)
 
@@ -158,7 +158,7 @@ def check_board(m,board,fp):
         require(body==open_body(fp),'open board must be static');return board
     require(type(board['rows']) is list and len(board['rows'])==len(m['slots']),'wrong final row count')
     for i,b in enumerate(board['rows']):
-        exact(b,ROW);integer(b['slot'],i,i);check_authorized({k:b[k] for k in AUTH});unhex(b['encoding_proof'],192)
+        exact(b,ROW);integer(b['slot'],i,i);check_authorized({k:b[k] for k in BALLOT_FIELDS});unhex(b['encoding_proof'],192)
         require(type(b['input_labels']) is list and len(b['input_labels'])==2,'bad labels')
         for l in b['input_labels']:unhex(l,32)
     require(len({b['nullifier'] for b in board['rows']})==len(m['slots']),'duplicate nullifier')
@@ -168,7 +168,7 @@ def check_board(m,board,fp):
     return board
 
 
-def load_board(root,m,fp):return check_board(m,read(public_dir(root)/'board.json'),fp)
+def load_board(root,m,fp):return check_board(m,read(child_path(public_dir(root), 'board.json')),fp)
 
 
 def check_state(m,state,fp):
@@ -194,9 +194,9 @@ def check_state(m,state,fp):
 
 
 def authority_files(root,m,fp):
-    folder=Path(root)/'authority'
-    require(all((folder/n).is_file() for n in ('state.json','checkpoint.json','secrets.json')),'authority state, checkpoint or secrets missing; refusing to recreate')
-    private=read(folder/'secrets.json');exact(private,('signing_key','intake_key','material'))
+    folder=child_path(root, 'authority')
+    require(all(child_path(folder, n).is_file() for n in ('state.json','checkpoint.json','secrets.json')),'authority state, checkpoint or secrets missing; refusing to recreate')
+    private=read(child_path(folder, 'secrets.json'));exact(private,('signing_key','intake_key','material'))
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
     key=Ed25519PrivateKey.from_private_bytes(unhex(private['signing_key'],32))
     require(key.public_key().public_bytes_raw().hex()==m['authority']['signing_key'],'authority signing key mismatch')
@@ -206,7 +206,7 @@ def authority_files(root,m,fp):
     require(sha256(unhex(material['pad'],m['capsule_bytes'])).hexdigest()==m['pad_sha256'],'private pad corrupted')
     require(type(material['defaults']) is list and len(material['defaults'])==len(m['slots']),'private defaults missing')
     for o in material['defaults']:check_opening(o);require(o['code']==3,'default must be abstention')
-    state=check_state(m,read(folder/'state.json'),fp);checkpoint=check_state(m,read(folder/'checkpoint.json'),fp)
+    state=check_state(m,read(child_path(folder, 'state.json')),fp);checkpoint=check_state(m,read(child_path(folder, 'checkpoint.json')),fp)
     require(checkpoint['sequence']<=state['sequence'],'authority rollback detected')
     if checkpoint['sequence']==state['sequence']:require(checkpoint==state,'authority fork detected')
     else:
@@ -214,12 +214,12 @@ def authority_files(root,m,fp):
         # private checkpoint. No public participation counter is needed.
         require(checkpoint['phase']=='open' and state['sequence']==checkpoint['sequence']+1,'invalid checkpoint transition')
         require(state['entries'][:len(checkpoint['entries'])]==checkpoint['entries'],'accepted input lost')
-        durable(folder/'checkpoint.json',state,True)
+        durable(child_path(folder, 'checkpoint.json'),state,True)
     return folder,private,material,state
 
 
 def sync_public(pub,m,fp,state):
-    path=pub/'board.json';desired=state['board']
+    path=child_path(pub, 'board.json');desired=state['board']
     if path.exists():
         current=read(path)
         if current['phase']=='closed':
@@ -230,7 +230,7 @@ def sync_public(pub,m,fp,state):
 
 
 def commit_state(folder,state):
-    durable(folder/'state.json',state,True);durable(folder/'checkpoint.json',state,True)
+    durable(child_path(folder, 'state.json'),state,True);durable(child_path(folder, 'checkpoint.json'),state,True)
 
 
 def cache_path(wallet_path,fp):return Path(wallet_path).with_name(Path(wallet_path).name+'.'+fp+'.cast.json')
@@ -246,7 +246,7 @@ def cast(root,fp,wallet_path,choice,proving_key=None):
             require(state['fingerprint']==fp and state['choice']==choice,'client already committed an immutable input')
             sealing.check_packet(state['packet'],fp);return state['packet']
         require(load_board(pub,m,fp)['phase']=='open' and accepting(m),'voting closed or deadline passed')
-        path=Path(proving_key) if proving_key else pub.parent/'parameters/authorization.pk'
+        path=Path(proving_key) if proving_key else child_path(pub.parent, 'parameters', 'authorization.pk')
         require(path.stat().st_size<=MAX_FILE,'proving key too large');pk=path.read_bytes()
         require(sha256(pk).hexdigest()==m['proving_key_sha256']['authorization'],'proving key changed')
         opening=native.call({'op':'authorize',**native_context(m),'wallet':read(wallet_path),'code':codes[choice],'proving_key':pk.hex()})
@@ -257,7 +257,7 @@ def cast(root,fp,wallet_path,choice,proving_key=None):
 def submit(root,fp,packet):
     """Durably accept one packet and return its signed acknowledgement."""
     pub,m=load_election(root,fp);sealing.check_packet(packet,fp);envelope=digest(packet)
-    folder=Path(root)/'authority';require(folder.is_dir(),'trusted intake unavailable')
+    folder=child_path(root, 'authority');require(folder.is_dir(),'trusted intake unavailable')
     with lock(folder):
         folder,private,_,state=authority_files(root,m,fp);sync_public(pub,m,fp,state)
         # Only possession of the exact original sealed packet permits recovery.
@@ -278,27 +278,27 @@ def submit(root,fp,packet):
 
 
 def close(root,fp):
-    pub,m=load_election(root,fp);folder=Path(root)/'authority';require(folder.is_dir(),'trusted release unavailable')
+    pub,m=load_election(root,fp);folder=child_path(root, 'authority');require(folder.is_dir(),'trusted release unavailable')
     with lock(folder):
         folder,private,material,state=authority_files(root,m,fp);sync_public(pub,m,fp,state)
         if state['phase']=='closed':return state['board']['snapshot']
         openings=[e['opening'] for e in state['entries']]
         openings.extend(material['defaults'][:len(m['slots'])-len(openings)])
         secrets.SystemRandom().shuffle(openings)  # Shuffle all N, never just voters.
-        path=Path(root)/'parameters/encoding.pk';require(path.stat().st_size<=MAX_FILE,'proving key too large');pk=path.read_bytes()
+        path=child_path(root, 'parameters', 'encoding.pk');require(path.stat().st_size<=MAX_FILE,'proving key too large');pk=path.read_bytes()
         require(sha256(pk).hexdigest()==m['proving_key_sha256']['encoding'],'encoding proving key changed')
         rows=native.call({'op':'encode',**native_context(m),'slots':m['slots'],'tables':material['tables'],'openings':openings,'proving_key':pk.hex()})['rows']
         body={'fingerprint':fp,'phase':'closed','rows':rows,'pad':material['pad'],'snapshot':None};body['snapshot']=snapshot(body)
         board=signed(private['signing_key'],body);check_board(m,board,fp)
         body=body_of(state,STATE_FIELDS);body.update(phase='closed',sequence=state['sequence']+1,board=board)
         # Commit the one transcript privately before any input labels/pad escape.
-        commit_state(folder,signed(private['signing_key'],body));durable(pub/'board.json',board)
+        commit_state(folder,signed(private['signing_key'],body));durable(child_path(pub, 'board.json'),board)
         return board['snapshot']
 
 
 def evaluate_board(pub,m,board):
     require(board['phase']=='closed','close before evaluation')
-    gc=loads(xor((pub/'capsule.bin').read_bytes(),unhex(board['pad'],m['capsule_bytes'])))
+    gc=loads(xor((child_path(pub, 'capsule.bin')).read_bytes(),unhex(board['pad'],m['capsule_bytes'])))
     return native.call({'op':'evaluate','spec':m['spec'],'circuit':gc,
                         'labels':[l for b in board['rows'] for l in b['input_labels']]})['passed']
 
@@ -306,15 +306,15 @@ def evaluate_board(pub,m,board):
 def tally(root,fp):
     pub,m=load_election(root,fp)
     with lock(pub):
-        require(not(pub/'result.json').exists(),'result already published');board=load_board(pub,m,fp);passed=evaluate_board(pub,m,board)
-        durable(pub/'result.json',{'fingerprint':fp,'snapshot':board['snapshot'],'passed':passed,'method':METHOD});return passed
+        require(not(child_path(pub, 'result.json')).exists(),'result already published');board=load_board(pub,m,fp);passed=evaluate_board(pub,m,board)
+        durable(child_path(pub, 'result.json'),{'fingerprint':fp,'snapshot':board['snapshot'],'passed':passed,'method':METHOD});return passed
 
 
 def verify(root,fp,snapshot_hash=None,receipts=()):
     pub,m=load_election(root,fp);board=load_board(pub,m,fp);require(board['phase']=='closed','board not closed')
     if snapshot_hash is not None:require(board['snapshot']==snapshot_hash,'expected snapshot mismatch')
     included={receipt(fp,b) for b in board['rows']};require(all(r in included for r in receipts),'missing receipt')
-    result=read(pub/'result.json');exact(result,('fingerprint','snapshot','passed','method'))
+    result=read(child_path(pub, 'result.json'));exact(result,('fingerprint','snapshot','passed','method'))
     require(result['fingerprint']==fp and result['snapshot']==board['snapshot'] and result['method']==METHOD,'wrong result context')
     require(type(result['passed']) is bool,'invalid result');actual=evaluate_board(pub,m,board)
     require(result['passed']==actual,'incorrect result');return actual
@@ -324,5 +324,5 @@ def export(root,destination,fp):
     pub,_=load_election(root,fp);verify(root,fp);destination=Path(destination)
     require(not destination.exists(),'export destination exists');destination.mkdir(parents=True)
     import shutil
-    for name in FILES:shutil.copyfile(pub/name,destination/name)
+    for name in FILES:shutil.copyfile(child_path(pub, name),child_path(destination, name))
     return destination

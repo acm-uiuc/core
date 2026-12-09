@@ -45,10 +45,11 @@ type Board = {
   signature: string;
 };
 type Pending = {
-  choice: BallotChoice;
+  choice: EncryptedValue | BallotChoice;
   packet: { receipt: string; fingerprint: string };
 };
 type Credential = { secret: string; organization: string; commitment: string };
+type EncryptedValue = { iv: string; ciphertext: string };
 
 const values = { yes: 1, no: 2, abstain: 3 };
 const awardMethod = "verified-uniform-release-v5";
@@ -82,6 +83,11 @@ const hex = (value: ArrayBuffer | Uint8Array) =>
     (byte) => byte.toString(16).padStart(2, "0"),
   ).join("");
 
+// Match the protocol's ordinal ordering, regardless of the browser's locale.
+function compareKeys(first: string, second: string) {
+  return first < second ? -1 : Number(first > second);
+}
+
 function canonical(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(canonical).join(",")}]`;
@@ -89,7 +95,7 @@ function canonical(value: unknown): string {
   if (typeof value === "object" && value !== null) {
     const object = value as Record<string, unknown>;
     return `{${Object.keys(object)
-      .sort()
+      .sort(compareKeys)
       .map((key) => `${JSON.stringify(key)}:${canonical(object[key])}`)
       .join(",")}}`;
   }
@@ -147,10 +153,111 @@ const read = <T>(key: string): T | undefined => {
 const write = (key: string, value: unknown) =>
   localStorage.setItem(key, JSON.stringify(value));
 
+const ballotKeyStore = "keys";
+const ballotKeyId = "local-ballot-key";
+
+async function openBallotKeyStore() {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open("acm-funding-vote", 1);
+    request.onupgradeneeded = () => {
+      request.result.createObjectStore(ballotKeyStore);
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+async function getBallotKey() {
+  return navigator.locks.request(ballotKeyId, async () => {
+    const db = await openBallotKeyStore();
+    try {
+      const storedKey = await new Promise<CryptoKey | undefined>(
+        (resolve, reject) => {
+          const request = db
+            .transaction(ballotKeyStore)
+            .objectStore(ballotKeyStore)
+            .get(ballotKeyId);
+          request.onsuccess = () =>
+            resolve(request.result as CryptoKey | undefined);
+          request.onerror = () => reject(request.error);
+        },
+      );
+      if (storedKey) {
+        return storedKey;
+      }
+      const newKey = await crypto.subtle.generateKey(
+        { name: "AES-GCM", length: 256 },
+        false,
+        ["encrypt", "decrypt"],
+      );
+      await new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction(ballotKeyStore, "readwrite");
+        transaction.oncomplete = () => resolve();
+        transaction.onabort = () => reject(transaction.error);
+        transaction.objectStore(ballotKeyStore).add(newKey, ballotKeyId);
+      });
+      return newKey;
+    } finally {
+      db.close();
+    }
+  });
+}
+
+async function encryptLocalValue(
+  key: string,
+  value: unknown,
+): Promise<EncryptedValue> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv, additionalData: encoder.encode(key) },
+    await getBallotKey(),
+    encoder.encode(JSON.stringify(value)),
+  );
+  return { iv: hex(iv), ciphertext: hex(ciphertext) };
+}
+
+async function decryptLocalValue<T>(
+  key: string,
+  value: EncryptedValue,
+): Promise<T> {
+  const plaintext = await crypto.subtle.decrypt(
+    {
+      name: "AES-GCM",
+      iv: bytes(value.iv),
+      additionalData: encoder.encode(key),
+    },
+    await getBallotKey(),
+    bytes(value.ciphertext),
+  );
+  return JSON.parse(decoder.decode(plaintext)) as T;
+}
+
+async function readCredential(key: string) {
+  const stored = read<Credential | EncryptedValue>(key);
+  if (!stored) {
+    return undefined;
+  }
+  if ("ciphertext" in stored) {
+    return decryptLocalValue<Credential>(key, stored);
+  }
+  // Upgrade an existing registration without changing its public commitment.
+  write(key, await encryptLocalValue(key, stored));
+  return stored;
+}
+
+async function readPendingBallot(key: string) {
+  const pending = read<Pending>(key);
+  if (pending && typeof pending.choice === "string") {
+    pending.choice = await encryptLocalValue(key, pending.choice);
+    write(key, pending);
+  }
+  return pending;
+}
+
 export async function prepareCredential(voteId: string, org: OrganizationId) {
   const key = storage(voteId, "credential", org);
   return navigator.locks.request(key, async () => {
-    const previous = read<Credential>(key);
+    const previous = await readCredential(key);
     if (previous) {
       return previous.commitment;
     }
@@ -158,11 +265,12 @@ export async function prepareCredential(voteId: string, org: OrganizationId) {
       wallet: { secret: string };
       credential: string;
     }>({ op: "credential" });
-    write(key, {
+    const encrypted = await encryptLocalValue(key, {
       secret: wallet.secret,
       organization: org,
       commitment: credential,
     });
+    write(key, encrypted);
     return credential;
   });
 }
@@ -374,9 +482,11 @@ export async function submitBallot(
   return navigator.locks.request(key, async () => {
     const rootFingerprint = vote.fingerprint;
     const manifest = await manifestAt(vote, rootFingerprint);
-    let pending = read<Pending>(key);
+    let pending = await readPendingBallot(key);
     if (!pending) {
-      const wallet = read<Credential>(storage(vote.voteId, "credential", org));
+      const wallet = await readCredential(
+        storage(vote.voteId, "credential", org),
+      );
       if (!wallet || !manifest.spec.credentials.includes(wallet.commitment)) {
         throw new Error(
           "This device does not hold the registered voting credential.",
@@ -397,14 +507,15 @@ export async function submitBallot(
         proving_key: hex(authorizationPk),
       });
       pending = {
-        choice,
+        choice: await encryptLocalValue(key, choice),
         packet: await seal(manifest, rootFingerprint, opening),
       };
       write(key, pending);
     }
     if (
-      pending.choice !== choice ||
-      pending.packet.fingerprint !== rootFingerprint
+      pending.packet.fingerprint !== rootFingerprint ||
+      typeof pending.choice === "string" ||
+      (await decryptLocalValue<BallotChoice>(key, pending.choice)) !== choice
     ) {
       throw new Error(
         "Retry the exact ballot already prepared on this device.",
@@ -417,7 +528,7 @@ export async function submitBallot(
 export async function recoverBallot(vote: FundingVote, org: OrganizationId) {
   const key = storage(vote.voteId, "packet", org);
   return navigator.locks.request(key, async () => {
-    const pending = read<Pending>(key);
+    const pending = await readPendingBallot(key);
     if (!pending || pending.packet.fingerprint !== vote.fingerprint) {
       throw new Error("This device has no saved ballot for this vote.");
     }

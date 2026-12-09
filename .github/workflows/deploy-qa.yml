@@ -78,7 +78,7 @@ jobs:
 
       - name: Test the browser Wasm and native voting service together
         run: |
-          python -m pip install -r src/fundingVote/requirements.txt
+          python -m pip install --only-binary=:all: --require-hashes -r src/fundingVote/requirements-linux-arm64.txt
           python -m unittest discover -s src/fundingVote/tests -t src/fundingVote
           node src/fundingVote/tests/browser_flow.mjs
         env:

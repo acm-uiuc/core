@@ -45,7 +45,7 @@ export const FundingVoteListPage: React.FC = () => {
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    void (async () => {
       try {
         const votes = await api.listVotes();
         const ballots = await Promise.all(

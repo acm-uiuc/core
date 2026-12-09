@@ -6,12 +6,14 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from core.common import child_path
+
 
 class LocalStore:
     def __init__(self, directory):
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self.database = self.directory / "elections.sqlite"
+        self.directory = Path(directory).resolve()
+        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.database = child_path(self.directory, "elections.sqlite")
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS elections (id TEXT PRIMARY KEY, revision INTEGER, data TEXT)")
 
@@ -35,7 +37,7 @@ class LocalStore:
 
     def put(self, election, name, data):
         key = f"{election}/{uuid4().hex}/{name}"
-        path = self.directory / key
+        path = child_path(self.directory, key)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("xb") as stream:
             stream.write(data)
@@ -44,7 +46,7 @@ class LocalStore:
         return key
 
     def get(self, key):
-        return (self.directory / key).read_bytes()
+        return child_path(self.directory, key).read_bytes()
 
     def download_url(self, key, content_type):
         return None

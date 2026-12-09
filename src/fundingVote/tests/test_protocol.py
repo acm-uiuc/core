@@ -98,7 +98,7 @@ class ProtocolTests(unittest.TestCase):
     def test_public_row_resealing_is_not_ack_oracle(self):
         m=self.manifest()
         for row in self.board()['rows']:
-            ballot={k:row[k] for k in p.AUTH};fake={'ballot':ballot,'code':3,'randomness':'00'*32}
+            ballot={k:row[k] for k in p.BALLOT_FIELDS};fake={'ballot':ballot,'code':3,'randomness':'00'*32}
             forged=sealing.seal(m['authority']['intake_key'],self.fp,p.receipt(self.fp,row),fake)
             with self.assertRaisesRegex(ValueError,'voting closed'):p.submit(self.e,self.fp,forged)
         self.clone(self.accepted_copy);m=self.manifest();inner=sealing.open_packet(p.read(self.a/'secrets.json')['intake_key'],m['authority']['intake_key'],self.packets[0],self.fp)

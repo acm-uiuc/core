@@ -133,6 +133,39 @@ globalThis.fetch = async (address, options = {}) => {
 };
 
 const stored = new Map();
+const browserKeys = new Map();
+const keyDatabase = {
+  close() {},
+  transaction() {
+    const transaction = {
+      objectStore: () => ({
+        get(key) {
+          const request = {};
+          queueMicrotask(() => {
+            request.result = browserKeys.get(key);
+            request.onsuccess();
+          });
+          return request;
+        },
+        add(value, key) {
+          assert.equal(browserKeys.has(key), false);
+          browserKeys.set(key, structuredClone(value));
+          queueMicrotask(() => transaction.oncomplete());
+        },
+      }),
+    };
+    return transaction;
+  },
+};
+Object.defineProperty(globalThis, "indexedDB", {
+  value: {
+    open() {
+      const request = { result: keyDatabase };
+      queueMicrotask(() => request.onsuccess());
+      return request;
+    },
+  },
+});
 Object.defineProperty(globalThis, "localStorage", {
   value: {
     getItem: (key) => stored.get(key) ?? null,
@@ -184,7 +217,29 @@ async function status(id, phase) {
 try {
   const voteId = randomUUID();
   const org = "S01";
+  const legacyVoteId = randomUUID();
+  const legacyKey = `acm-funding-vote-v5:${legacyVoteId}:credential:${org}`;
+  const legacyCommitment = "f0".repeat(32);
+  stored.set(
+    legacyKey,
+    JSON.stringify({
+      secret: "01".repeat(32),
+      organization: org,
+      commitment: legacyCommitment,
+    }),
+  );
+  assert.equal(await prepareCredential(legacyVoteId, org), legacyCommitment);
+  assert.deepEqual(Object.keys(JSON.parse(stored.get(legacyKey))).sort(), [
+    "ciphertext",
+    "iv",
+  ]);
   const commitment = await prepareCredential(voteId, org);
+  assert.equal(await prepareCredential(voteId, org), commitment);
+  const savedWallet = JSON.parse(
+    stored.get(`acm-funding-vote-v5:${voteId}:credential:${org}`),
+  );
+  assert.deepEqual(Object.keys(savedWallet).sort(), ["ciphertext", "iv"]);
+  assert.equal([...browserKeys.values()][0].extractable, false);
   const binding = "f1".repeat(32);
   lifecycle({
     action: "prepare",
@@ -222,6 +277,13 @@ try {
     assert.equal(hasPendingBallot(vote, org), true);
     expectedAcknowledgement = lostAcknowledgement;
   }
+  const savedBallot = JSON.parse(
+    stored.get(`acm-funding-vote-v5:${voteId}:packet:${org}`),
+  );
+  assert.deepEqual(Object.keys(savedBallot.choice).sort(), [
+    "ciphertext",
+    "iv",
+  ]);
   await assert.rejects(submitBallot(vote, org, "no"), /exact ballot/);
 
   lifecycle({ action: "close", id: voteId });

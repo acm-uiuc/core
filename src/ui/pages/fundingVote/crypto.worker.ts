@@ -10,23 +10,23 @@ let engine: Promise<CryptoExports> | undefined;
 async function loadEngine() {
   const response = await fetch("/funding-vote/voting_engine.wasm", {
     credentials: "omit",
+    mode: "same-origin",
+    redirect: "error",
   });
   if (!response.ok) {
     throw new Error("Voting proof engine could not be loaded.");
   }
-  const { instance } = await WebAssembly.instantiate(
-    await response.arrayBuffer(),
-    {
-      vote: {
-        random_bytes: (pointer: number, length: number) => {
-          const bytes = new Uint8Array(exports.memory.buffer, pointer, length);
-          for (let i = 0; i < length; i += 65_536) {
-            crypto.getRandomValues(bytes.subarray(i, i + 65_536));
-          }
-        },
+  const module = await WebAssembly.compile(await response.arrayBuffer());
+  const instance = await WebAssembly.instantiate(module, {
+    vote: {
+      random_bytes: (pointer: number, length: number) => {
+        const bytes = new Uint8Array(exports.memory.buffer, pointer, length);
+        for (let i = 0; i < length; i += 65_536) {
+          crypto.getRandomValues(bytes.subarray(i, i + 65_536));
+        }
       },
     },
-  );
+  });
   const exports = instance.exports as unknown as CryptoExports;
   return exports;
 }
