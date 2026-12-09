@@ -24,6 +24,7 @@ const ballots = vi.hoisted(() => ({
   recoverBallot: vi.fn(),
   submitBallot: vi.fn(),
   verifyFundingVote: vi.fn(),
+  verifyFundingVoteFiles: vi.fn(),
 }));
 const guard = vi.hoisted(() => ({
   manage: false,
@@ -242,6 +243,84 @@ describe("Funding vote detail", () => {
       vote.fingerprint,
       JSON.stringify(ballot.acknowledgement),
     );
+  });
+
+  it("recomputes a downloaded public record in its own section", async () => {
+    const user = userEvent.setup();
+    const published = { ...vote, stage: "tallied", outcome: "pass" };
+    core.get.mockResolvedValue({ data: published });
+    ballots.verifyFundingVoteFiles.mockResolvedValue({
+      status: "SUCCESS",
+      steps: [],
+      checkedBallot: false,
+      outcome: "pass",
+      resultComparison: { published: "pass", recomputed: "pass" },
+    });
+    renderAt(detailPath);
+
+    expect(
+      await screen.findByRole("heading", { name: "Verify your vote" }),
+    ).toBeVisible();
+    const recompute = screen.getByRole("button", { name: "Recompute result" });
+    expect(recompute).toBeDisabled();
+    const files = [
+      "election.json",
+      "board.json",
+      "capsule.bin",
+      "result.json",
+    ].map((name) => new File(["data"], name));
+    const input = document.querySelector<HTMLInputElement>(
+      'input[type="file"][multiple]',
+    )!;
+    await user.upload(input, files);
+    expect(recompute).toBeDisabled();
+    await user.type(
+      screen.getByRole("textbox", { name: "Saved vote fingerprint" }),
+      ` ${vote.fingerprint.toUpperCase()} `,
+    );
+    await user.click(recompute);
+
+    expect(await screen.findByText("Recomputed result")).toBeVisible();
+    expect(screen.getByText("Published result")).toBeVisible();
+    expect(screen.getAllByText("Pass", { exact: true })).toHaveLength(2);
+    expect(ballots.verifyFundingVoteFiles).toHaveBeenCalledExactlyOnceWith(
+      published,
+      vote.fingerprint,
+      files,
+    );
+    expect(ballots.verifyFundingVote).not.toHaveBeenCalled();
+  });
+
+  it("keeps the fingerprint-only check in a separate collapsed section", async () => {
+    const user = userEvent.setup();
+    const published = { ...vote, stage: "tallied", outcome: "fail" };
+    core.get.mockResolvedValue({ data: published });
+    ballots.verifyFundingVote.mockResolvedValue({
+      status: "SUCCESS",
+      steps: [],
+      checkedBallot: false,
+      outcome: "fail",
+    });
+    renderAt(detailPath);
+
+    const fallback = await screen.findByRole("button", {
+      name: "Didn't vote? Verify the result another way",
+    });
+    expect(fallback).toHaveAttribute("aria-expanded", "false");
+    await user.click(fallback);
+    await user.type(
+      screen.getByRole("textbox", { name: "Vote fingerprint" }),
+      vote.fingerprint,
+    );
+    await user.click(screen.getByRole("button", { name: "Verify result" }));
+
+    expect(await screen.findByText("The result is correct")).toBeVisible();
+    expect(ballots.verifyFundingVote).toHaveBeenCalledExactlyOnceWith(
+      published,
+      vote.fingerprint,
+      undefined,
+    );
+    expect(ballots.verifyFundingVoteFiles).not.toHaveBeenCalled();
   });
 
   it("recovers a saved ballot receipt after the vote closes", async () => {

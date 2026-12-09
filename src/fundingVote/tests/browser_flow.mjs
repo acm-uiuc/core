@@ -12,6 +12,7 @@ import {
   recoverBallot,
   submitBallot,
   verifyFundingVote,
+  verifyFundingVoteFiles,
 } from "../../ui/pages/fundingVote/ballotClient.ts";
 
 const testDirectory = await mkdtemp(
@@ -305,6 +306,64 @@ try {
     (await verifyFundingVote(vote, "00".repeat(32), receipt)).status,
     "WRONG_FINGERPRINT",
   );
+
+  if (!liveAuthorityUrl) {
+    const files = [
+      "election.json",
+      "board.json",
+      "capsule.bin",
+      "result.json",
+    ].map((name) => {
+      const [status, , body] = dispatch({
+        method: "GET",
+        path: `/elections/${voteId}/files/${name}`,
+      });
+      assert.equal(status, 200);
+      const filename = name === "board.json" ? "board (1).json" : name;
+      return new File([Buffer.from(body, "base64")], filename);
+    });
+    const fetchRecord = globalThis.fetch;
+    globalThis.fetch = () =>
+      assert.fail("Local file verification requested a URL.");
+    try {
+      const local = await verifyFundingVoteFiles(vote, vote.fingerprint, files);
+      assert.equal(local.status, "SUCCESS");
+      assert.equal(local.checkedBallot, false);
+      assert.deepEqual(local.resultComparison, {
+        published: "pass",
+        recomputed: "pass",
+      });
+      await assert.rejects(
+        verifyFundingVoteFiles(vote, vote.fingerprint, files.slice(1)),
+        /Select one copy each/,
+      );
+      assert.equal(
+        (await verifyFundingVoteFiles(vote, "00".repeat(32), files)).status,
+        "WRONG_FINGERPRINT",
+      );
+      const invalidBoard = await verifyFundingVoteFiles(
+        vote,
+        vote.fingerprint,
+        [files[0], new File(["{}"], "board.json"), ...files.slice(2)],
+      );
+      assert.equal(invalidBoard.status, "INVALID_ELECTION_RECORD");
+      assert.equal(invalidBoard.resultComparison, undefined);
+      const publishedResult = JSON.parse(await files[3].text());
+      publishedResult.passed = false;
+      const mismatch = await verifyFundingVoteFiles(vote, vote.fingerprint, [
+        ...files.slice(0, 3),
+        new File([JSON.stringify(publishedResult)], "result.json"),
+      ]);
+      assert.equal(mismatch.status, "INVALID_ELECTION_RECORD");
+      assert.deepEqual(mismatch.resultComparison, {
+        published: "fail",
+        recomputed: "pass",
+      });
+      console.log("Verified downloaded voting files without network access.");
+    } finally {
+      globalThis.fetch = fetchRecord;
+    }
+  }
 
   console.log(
     `Verified browser ballot and independent result using ${wasmPath ? "the Wasm engine" : "the native engine"} and ${liveAuthorityUrl ? "AWS QA" : "the local authority"}.`,

@@ -7,6 +7,7 @@ import {
   Card,
   Container,
   FileButton,
+  FileInput,
   Group,
   List,
   Loader,
@@ -35,6 +36,7 @@ import { useNavigate, useParams } from "react-router-dom";
 import type { FundingVoteOrganizationId } from "@common/types/fundingVote";
 import { AuthGuard } from "@ui/components/AuthGuard";
 import { useFundingVoteApi } from "./useFundingVoteApi";
+import { verifyFundingVoteFiles } from "./ballotClient";
 import {
   AuditReport,
   AuditStepStatus,
@@ -336,6 +338,8 @@ const stepStyle: Record<
 
 export const AuditResult: React.FC<{ report: AuditReport }> = ({ report }) => {
   const success = report.status === "SUCCESS";
+  const comparison = report.resultComparison;
+  const mismatch = comparison && comparison.published !== comparison.recomputed;
   return (
     <Stack gap="sm">
       <Alert
@@ -351,7 +355,9 @@ export const AuditResult: React.FC<{ report: AuditReport }> = ({ report }) => {
       >
         {success
           ? "The published result matches the official record."
-          : auditStatusMessages[report.status]}
+          : mismatch
+            ? "The result from your browser differs from the published result."
+            : auditStatusMessages[report.status]}
       </Alert>
       <Accordion variant="contained">
         <Accordion.Item value="steps">
@@ -385,6 +391,113 @@ export const AuditResult: React.FC<{ report: AuditReport }> = ({ report }) => {
         </Accordion.Item>
       </Accordion>
     </Stack>
+  );
+};
+
+const PublicRecordCheck: React.FC<{ vote: FundingVote }> = ({ vote }) => {
+  const [files, setFiles] = useState<File[]>([]);
+  const [fingerprint, setFingerprint] = useState("");
+  const [report, setReport] = useState<AuditReport | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [checking, setChecking] = useState(false);
+
+  const clearResult = () => {
+    setReport(null);
+    setError(null);
+  };
+
+  const check = async () => {
+    setChecking(true);
+    clearResult();
+    try {
+      setReport(
+        await verifyFundingVoteFiles(
+          vote,
+          fingerprint.trim().toLowerCase(),
+          files,
+        ),
+      );
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  return (
+    <Card withBorder p="md">
+      <Stack gap="sm">
+        <Title order={4}>Recompute the result</Title>
+        <Text size="sm" c="dimmed">
+          Recalculate the outcome in this browser using the downloaded files.
+        </Text>
+        <FileInput
+          label="Public record files"
+          placeholder="Select the four files"
+          description="election.json, board.json, capsule.bin, result.json"
+          accept=".json,.bin"
+          multiple
+          clearable
+          clearButtonProps={{ "aria-label": "Clear public record files" }}
+          disabled={checking}
+          value={files}
+          onChange={(selected) => {
+            setFiles(selected);
+            clearResult();
+          }}
+        />
+        <TextInput
+          label="Saved vote fingerprint"
+          description="Use the fingerprint you saved while voting was open."
+          value={fingerprint}
+          onChange={(e) => {
+            setFingerprint(e.currentTarget.value);
+            clearResult();
+          }}
+          disabled={checking}
+          styles={{ input: { fontFamily: "monospace" } }}
+        />
+        <Group>
+          <Button
+            variant="light"
+            leftSection={<IconShieldCheck size={16} />}
+            disabled={!files.length || !fingerprint.trim()}
+            loading={checking}
+            onClick={check}
+          >
+            Recompute result
+          </Button>
+        </Group>
+        {error && (
+          <Alert color="red" icon={<IconAlertCircle />}>
+            {error}
+          </Alert>
+        )}
+        {report?.resultComparison && (
+          <SimpleGrid cols={2} spacing="xs">
+            <div>
+              <Text size="sm" c="dimmed">
+                Published result
+              </Text>
+              <Text fw={500}>
+                {report.resultComparison.published === "pass" ? "Pass" : "Fail"}
+              </Text>
+            </div>
+            <div>
+              <Text size="sm" c="dimmed">
+                Recomputed result
+              </Text>
+              <Text fw={500}>
+                {report.resultComparison.recomputed === "pass"
+                  ? "Pass"
+                  : "Fail"}
+              </Text>
+            </div>
+          </SimpleGrid>
+        )}
+        {report && <AuditResult report={report} />}
+      </Stack>
+    </Card>
   );
 };
 
@@ -466,25 +579,33 @@ export const ResultSection: React.FC<{
         </div>
       </Group>
 
-      <Text fw={500} mt="sm">
-        Check that your vote was counted
-      </Text>
-      <Text size="sm" c="dimmed">
-        Upload the proof of vote file you downloaded after voting.
-      </Text>
-      <Group>
-        <FileButton onChange={checkProofFile} accept="application/json,.json">
-          {(props) => (
-            <Button
-              {...props}
-              leftSection={<IconUpload size={16} />}
-              loading={checking}
-            >
-              Upload proof of vote
-            </Button>
-          )}
-        </FileButton>
-      </Group>
+      <SimpleGrid cols={{ base: 1, sm: 2 }}>
+        <Card withBorder p="md">
+          <Stack gap="sm">
+            <Title order={4}>Verify your vote</Title>
+            <Text size="sm" c="dimmed">
+              Use your proof of vote to check that your ballot was counted.
+            </Text>
+            <Group>
+              <FileButton
+                onChange={checkProofFile}
+                accept="application/json,.json"
+              >
+                {(props) => (
+                  <Button
+                    {...props}
+                    leftSection={<IconUpload size={16} />}
+                    loading={checking}
+                  >
+                    Upload proof of vote
+                  </Button>
+                )}
+              </FileButton>
+            </Group>
+          </Stack>
+        </Card>
+        <PublicRecordCheck key={vote.voteId} vote={vote} />
+      </SimpleGrid>
       {error && (
         <Alert color="red" icon={<IconAlertCircle />}>
           {error}

@@ -90,6 +90,8 @@ export interface AuditReport {
   steps: AuditStep[];
   /** Present when the result itself was verified. */
   outcome?: VoteOutcome;
+  /** Available after recomputing a result and validating the published result's context. */
+  resultComparison?: { published: VoteOutcome; recomputed: VoteOutcome };
   /** Whether a ballot acknowledgement was checked. */
   checkedBallot: boolean;
 }

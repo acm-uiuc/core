@@ -6,6 +6,7 @@ import type {
   BallotChoice,
   FundingVote,
   MyBallot,
+  VoteOutcome,
 } from "./types";
 
 type ProofInput = Record<string, unknown>;
@@ -64,6 +65,9 @@ const protocolFiles = [
   "board.json",
   "result.json",
 ] as const;
+type ReadPublicFile = (
+  name: (typeof protocolFiles)[number],
+) => Promise<ArrayBuffer>;
 const isHex = (value: unknown, bytes: number): value is string =>
   typeof value === "string" &&
   value.length === bytes * 2 &&
@@ -412,11 +416,15 @@ const engineContext = (manifest: Manifest) => ({
   default_authorization_commitment: manifest.default_authorization_commitment,
 });
 
-async function manifestAt(vote: FundingVote, fingerprint: string) {
+async function manifestAt(
+  vote: FundingVote,
+  fingerprint: string,
+  readPublicFile: ReadPublicFile = (name) => file(vote, name),
+) {
   if (!isHex(fingerprint, 32)) {
     throw new Error("A saved election fingerprint is required.");
   }
-  const manifest = parseFile<Manifest>(await file(vote, "election.json"));
+  const manifest = parseFile<Manifest>(await readPublicFile("election.json"));
   if (
     (await jsonHash(manifest)) !== fingerprint ||
     manifest.protocol !== "acm-voting-private-participation-v5" ||
@@ -585,27 +593,69 @@ export async function verifyFundingVote(
   vote: FundingVote,
   fingerprint: string,
   acknowledgement?: string,
+) {
+  return verifyPublicRecord(
+    vote,
+    fingerprint,
+    (name) => file(vote, name),
+    acknowledgement,
+  );
+}
+
+export async function verifyFundingVoteFiles(
+  vote: FundingVote,
+  fingerprint: string,
+  files: File[],
+): Promise<AuditReport> {
+  const selected = new Map(
+    files.map((file) => [
+      // Browsers may append a number when downloading the same filename again.
+      file.name.replace(/ \(\d+\)(?=\.(?:json|bin)$)/, ""),
+      file,
+    ]),
+  );
+  if (
+    files.length !== protocolFiles.length ||
+    protocolFiles.some((name) => !selected.has(name))
+  ) {
+    throw new Error(
+      "Select one copy each of election.json, board.json, capsule.bin, and result.json.",
+    );
+  }
+  // The largest valid record encodes a capsule pad of at most 3 MB as hex.
+  if (files.some((file) => file.size > 8_000_000)) {
+    throw new Error("A public record file is too large.");
+  }
+  return verifyPublicRecord(vote, fingerprint, (name) =>
+    selected.get(name)!.arrayBuffer(),
+  );
+}
+
+async function verifyPublicRecord(
+  vote: FundingVote,
+  fingerprint: string,
+  readPublicFile: ReadPublicFile,
+  acknowledgement?: string,
 ): Promise<AuditReport> {
   const steps: AuditReport["steps"] = [];
-  const report = (
-    status: AuditStatus,
-    outcome?: "pass" | "fail",
-  ): AuditReport => ({
+  let resultComparison: AuditReport["resultComparison"];
+  const report = (status: AuditStatus, outcome?: VoteOutcome): AuditReport => ({
     status,
     steps,
     outcome,
+    resultComparison,
     checkedBallot: Boolean(acknowledgement),
   });
   if (vote.fingerprint !== fingerprint) {
     return report("WRONG_FINGERPRINT");
   }
   try {
-    const manifest = await manifestAt(vote, fingerprint);
+    const manifest = await manifestAt(vote, fingerprint, readPublicFile);
     steps.push({ label: "Election fingerprint and proposal", status: "valid" });
     const [boardFile, capsuleFile, resultFile] = await Promise.all([
-      file(vote, "board.json"),
-      file(vote, "capsule.bin"),
-      file(vote, "result.json"),
+      readPublicFile("board.json"),
+      readPublicFile("capsule.bin"),
+      readPublicFile("result.json"),
     ]);
     const board = parseFile<Board>(boardFile);
     const { signature, ...body } = board;
@@ -668,14 +718,21 @@ export async function verifyFundingVote(
       published.fingerprint !== fingerprint ||
       published.snapshot !== snapshot ||
       published.method !== awardMethod ||
-      published.passed !== passed
+      typeof published.passed !== "boolean"
     ) {
       return report("INVALID_ELECTION_RECORD");
     }
+    resultComparison = {
+      published: published.passed ? "pass" : "fail",
+      recomputed: passed ? "pass" : "fail",
+    };
     steps.push({
       label: "Election result independently recomputed",
       status: "valid",
     });
+    if (published.passed !== passed) {
+      return report("INVALID_ELECTION_RECORD");
+    }
     if (acknowledgement) {
       let ack: BallotAcknowledgement;
       try {
