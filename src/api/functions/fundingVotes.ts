@@ -12,6 +12,7 @@ import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import {
   fundingVoteAuthorityStatus,
+  fundingVoteId,
   type FundingVoteOrganizationId,
   type FundingVoteRule,
 } from "common/types/fundingVote.js";
@@ -155,7 +156,11 @@ export async function authorityStatus(vote: StoredFundingVote) {
   if (!origin) {
     return undefined;
   }
-  const response = await fetch(`${origin}/elections/${vote.voteId}`, {
+  const { voteId } = fundingVoteId.parse(vote);
+  const statusUrl = new URL(origin);
+  statusUrl.pathname = `${statusUrl.pathname.replace(/\/$/, "")}/elections/${voteId}`;
+  const response = await fetch(statusUrl, {
+    redirect: "error",
     signal: AbortSignal.timeout(4000),
   });
   if (response.status === 404) {
@@ -253,6 +258,7 @@ export async function notifyFundingVote(
   }
   const response = await fetch(`${origin}/internal/jobs`, {
     method: "POST",
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       "X-Vote-Control": localToken,

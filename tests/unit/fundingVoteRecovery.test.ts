@@ -8,7 +8,11 @@ import {
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { mockClient } from "aws-sdk-client-mock";
 import { afterAll, afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { StoredFundingVote } from "../../src/api/functions/fundingVotes.js";
+import {
+  authorityStatus,
+  type StoredFundingVote,
+} from "../../src/api/functions/fundingVotes.js";
+import { isAtLimit } from "../../src/api/functions/rateLimit.js";
 import init from "../../src/api/server.js";
 import { genericConfig } from "../../src/common/config.js";
 import { createJwt } from "./utils.js";
@@ -27,6 +31,7 @@ const records = new Map<string, StoredFundingVote>();
 const votingLeads = new Map<string, string>();
 
 beforeEach(() => {
+  database.resetHistory();
   records.clear();
   votingLeads.clear();
   records.set(voteId, {
@@ -246,19 +251,24 @@ test("rejects missing, blank or oversized titles and requires a manager", async 
 });
 
 test("preserves the published binding for a legacy vote", async () => {
-  vi.stubGlobal("fetch", async () =>
+  const fetchStatus = vi.fn(async () =>
     Response.json({
       phase: "tallied",
       fingerprint: "12".repeat(32),
       outcome: "pass",
     }),
   );
+  vi.stubGlobal("fetch", fetchStatus);
   const response = await app.inject({
     method: "GET",
     url: `${createUrl}/${voteId}`,
     headers: { authorization: `Bearer ${createJwt()}` },
   });
   expect(response.statusCode).toBe(200);
+  expect(fetchStatus).toHaveBeenCalledWith(
+    new URL(`https://votes.example.com/elections/${voteId}`),
+    expect.objectContaining({ redirect: "error" }),
+  );
   const vote = response.json();
   expect(vote).toMatchObject({
     title: "Test funding",
@@ -276,6 +286,15 @@ test("preserves the published binding for a legacy vote", async () => {
   }
 });
 
+test("rejects an invalid stored vote ID before contacting the voting service", async () => {
+  const fetchStatus = vi.fn();
+  vi.stubGlobal("fetch", fetchStatus);
+  await expect(
+    authorityStatus({ ...records.get(voteId)!, voteId: "invalid-vote-id" }),
+  ).rejects.toThrow();
+  expect(fetchStatus).not.toHaveBeenCalled();
+});
+
 const restart = (jwt = createJwt()) =>
   app.inject({
     method: "POST",
@@ -283,6 +302,27 @@ const restart = (jwt = createJwt()) =>
     headers: { authorization: `Bearer ${jwt}` },
     payload: { deadline: null },
   });
+
+test.each(["restart", "close"])(
+  "rate limits vote %s before accessing the vote",
+  async (action) => {
+    vi.mocked(isAtLimit).mockResolvedValueOnce({
+      limited: true,
+      resetTime: Math.floor(Date.now() / 1000) + 30,
+      used: 20,
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: `${createUrl}/${voteId}/${action}`,
+      headers: { authorization: `Bearer ${createJwt()}` },
+      ...(action === "restart" && { payload: { deadline: null } }),
+    });
+    expect(response.statusCode).toBe(429);
+    expect(
+      database.commandCalls(GetItemCommand, { TableName: tableName }),
+    ).toHaveLength(0);
+  },
+);
 
 test("restarts expired preparation once, with a new ID and empty registration", async () => {
   vi.stubGlobal("fetch", async () =>
