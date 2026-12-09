@@ -2,12 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
 from authority import Authority, MissingElection
 from core import common, protocol
-from service import DOWNLOAD_LINK_TYPE, public_handler
+from service import DOWNLOAD_LINK_TYPE, authority as service_authority, public_handler
 from store import LocalStore
 
 
@@ -48,6 +48,38 @@ class AuthorityTests(unittest.TestCase):
             self.assertEqual(common.loads(reply["body"]), {"url": url})
             self.assertEqual(public_handler({**event, "rawQueryString": ""}, None)["statusCode"], 302)
             files.assert_called_with(election, "election.json")
+
+    def test_aws_download_signer_uses_the_regional_storage_endpoint(self):
+        boto3 = Mock()
+        config = Mock()
+        endpoint = "https://s3.us-east-2.amazonaws.com"
+        with patch.dict("sys.modules", {"boto3": boto3, "botocore.config": config}), patch.dict(
+            "os.environ", {
+                "VOTE_STATE_TABLE": "test-table",
+                "VOTE_FILES_BUCKET": "test-vote-files",
+                "VOTE_S3_ENDPOINT": endpoint,
+            },
+        ):
+            store = service_authority.__wrapped__().store
+            store.download_url("public/election.json", "application/json")
+
+        config.Config.assert_called_once_with(
+            signature_version="s3v4", s3={"addressing_style": "virtual"},
+        )
+        boto3.client.assert_has_calls([
+            call("dynamodb"),
+            call("s3", endpoint_url=endpoint, config=config.Config.return_value),
+        ])
+        store.s3.generate_presigned_url.assert_called_once_with(
+            "get_object",
+            Params={
+                "Bucket": "test-vote-files",
+                "Key": "public/election.json",
+                "ResponseContentType": "application/json",
+                "ResponseCacheControl": "no-store",
+            },
+            ExpiresIn=120,
+        )
 
     def test_real_receipt_missing_organization_and_one_public_snapshot(self):
         with TemporaryDirectory() as temp:

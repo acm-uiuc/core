@@ -5,6 +5,7 @@ data "archive_file" "package" {
 }
 
 data "aws_region" "current" {}
+data "aws_partition" "current" {}
 data "aws_caller_identity" "current" {}
 
 resource "aws_dynamodb_table" "core" {
@@ -189,6 +190,7 @@ locals {
   variables = {
     VOTE_STATE_TABLE           = aws_dynamodb_table.authority.name
     VOTE_FILES_BUCKET          = aws_s3_bucket.files.id
+    VOTE_S3_ENDPOINT           = "https://s3.${data.aws_region.current.region}.${data.aws_partition.current.dns_suffix}"
     VOTE_JOBS_QUEUE            = aws_sqs_queue.jobs.url
     FUNDING_VOTE_NATIVE_BINARY = "/var/task/voting-core"
   }

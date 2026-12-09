@@ -24,7 +24,11 @@ RESPONSE_TYPES = frozenset(("application/json", "application/octet-stream", DOWN
 @lru_cache
 def authority():
     if os.getenv("VOTE_STATE_TABLE"):
-        return Authority(AwsStore(os.environ["VOTE_STATE_TABLE"], os.environ["VOTE_FILES_BUCKET"]))
+        return Authority(AwsStore(
+            os.environ["VOTE_STATE_TABLE"],
+            os.environ["VOTE_FILES_BUCKET"],
+            os.environ["VOTE_S3_ENDPOINT"],
+        ))
     return Authority(LocalStore(os.getenv("VOTE_LOCAL_DATA", ".local-votes")))
 
 

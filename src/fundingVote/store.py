@@ -64,10 +64,16 @@ def is_due(record, now):
 
 
 class AwsStore:
-    def __init__(self, table, bucket):
+    def __init__(self, table, bucket, s3_endpoint):
         import boto3
+        from botocore.config import Config
+
         self.dynamo = boto3.client("dynamodb")
-        self.s3 = boto3.client("s3")
+        # Sign the regional URL directly; browsers reject a redirected download.
+        self.s3 = boto3.client(
+            "s3", endpoint_url=s3_endpoint,
+            config=Config(signature_version="s3v4", s3={"addressing_style": "virtual"}),
+        )
         self.table = table
         self.bucket = bucket
 
