@@ -14,6 +14,7 @@ import {
   Checkbox,
   NumberInput,
   TextInput,
+  Textarea,
   Title,
 } from "@mantine/core";
 import { IconAlertCircle, IconEye } from "@tabler/icons-react";
@@ -23,13 +24,7 @@ import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
 import { fundingVoteManagerRoles } from "./config";
 import { useFundingVoteApi } from "./useFundingVoteApi";
 import { FundingVote } from "./types";
-import {
-  errorMessage,
-  formatCents,
-  formatDateTime,
-  orgName,
-  StatusBadge,
-} from "./shared";
+import { errorMessage, formatDateTime, orgName, StatusBadge } from "./shared";
 
 export const FundingVoteManagePage: React.FC = () => {
   const navigate = useNavigate();
@@ -45,7 +40,9 @@ export const FundingVoteManagePage: React.FC = () => {
     null,
   );
   const [createError, setCreateError] = useState<string | null>(null);
-  const [requestId, setRequestId] = useState("");
+  const [creationVoteId, setCreationVoteId] = useState("");
+  const [title, setTitle] = useState("");
+  const [description, setDescription] = useState("");
   const [numerator, setNumerator] = useState<number | string>(1);
   const [denominator, setDenominator] = useState<number | string>(2);
   const [deadline, setDeadline] = useState("");
@@ -68,7 +65,11 @@ export const FundingVoteManagePage: React.FC = () => {
 
   const openCreation = (previous: FundingVote | null = null) => {
     setRestartingVote(previous);
-    setRequestId("");
+    if (!previous) {
+      setCreationVoteId(crypto.randomUUID());
+    }
+    setTitle("");
+    setDescription("");
     setNumerator(1);
     setDenominator(2);
     setDeadline("");
@@ -86,16 +87,18 @@ export const FundingVoteManagePage: React.FC = () => {
       if (restartingVote) {
         await api.restartVote(restartingVote.voteId, cutoff);
       } else {
-        await api.createFromRequest(
-          requestId.trim(),
-          {
+        await api.createVote({
+          voteId: creationVoteId,
+          title: title.trim(),
+          description: description.trim() || undefined,
+          rule: {
             numerator: Number(numerator),
             denominator: Number(denominator),
             inclusive,
             zeroPass,
           },
-          cutoff,
-        );
+          deadline: cutoff,
+        });
       }
       setCreating(false);
       await load();
@@ -159,24 +162,14 @@ export const FundingVoteManagePage: React.FC = () => {
   const columns: Column<FundingVote>[] = [
     {
       key: "title",
-      label: "Funding Request",
+      label: "Vote Title",
       isPrimaryColumn: true,
       render: (vote) => (
         <Group gap="xs">
-          <Text>{vote.title}</Text>
+          <Text style={{ overflowWrap: "anywhere" }}>{vote.title}</Text>
           <StatusBadge vote={vote} />
         </Group>
       ),
-    },
-    {
-      key: "requestingOrg",
-      label: "Requested By",
-      render: (vote) => orgName(vote.requestingOrg),
-    },
-    {
-      key: "amount",
-      label: "Amount",
-      render: (vote) => formatCents(vote.amountCents),
     },
     {
       key: "orgs",
@@ -267,8 +260,7 @@ export const FundingVoteManagePage: React.FC = () => {
           </Button>
         </Group>
         <Text size="sm" c="dimmed">
-          End voting on funding requests. Ending a vote counts the votes and
-          publishes the result.
+          Ending a vote counts the ballots and publishes the result.
         </Text>
         {error && (
           <Alert color="red" icon={<IconAlertCircle />} my="md">
@@ -306,11 +298,21 @@ export const FundingVoteManagePage: React.FC = () => {
                 Organizations must register again.
               </Text>
             ) : (
-              <TextInput
-                label="Funding request ID"
-                value={requestId}
-                onChange={(event) => setRequestId(event.currentTarget.value)}
-              />
+              <>
+                <TextInput
+                  label="Vote Title"
+                  required
+                  value={title}
+                  onChange={(event) => setTitle(event.currentTarget.value)}
+                />
+                <Textarea
+                  label="Description (optional)"
+                  value={description}
+                  onChange={(event) =>
+                    setDescription(event.currentTarget.value)
+                  }
+                />
+              </>
             )}
             <TextInput
               label="Cutoff (optional, local time)"
@@ -364,7 +366,7 @@ export const FundingVoteManagePage: React.FC = () => {
             {createError && <Alert color="red">{createError}</Alert>}
             <Button
               loading={working}
-              disabled={!restartingVote && (!requestId.trim() || !denominator)}
+              disabled={!restartingVote && (!title.trim() || !denominator)}
               onClick={() => void create()}
             >
               Start Registration

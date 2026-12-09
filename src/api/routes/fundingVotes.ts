@@ -1,20 +1,21 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { OrganizationId } from "@acm-uiuc/js-shared";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import type { FastifyPluginAsync } from "fastify";
 import type { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
 import { assertAuthenticated } from "api/authenticated.js";
 import { withRoles, withTags } from "api/components/index.js";
-import { getAccessibleFundingRequest } from "api/functions/fundingRequests.js";
 import { getAllVotingLeads } from "api/functions/organizations.js";
 import {
   authorityStatus,
   deadlinePassed,
-  fundingVoteIdFor,
   getVoteAuthority,
   listFundingVotes,
   notifyFundingVote,
   presentFundingVote,
   readFundingVote,
+  replacementVoteIdFor,
   saveFundingVote,
   type StoredFundingVote,
 } from "api/functions/fundingVotes.js";
@@ -125,32 +126,35 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
       onRequest: fastify.authorizeFromSchema,
     },
     assertAuthenticated(async (request, reply) => {
-      const { requestId, rule, deadline } = request.body;
+      const { voteId: requestedId, title, rule, deadline } = request.body;
+      const voteId = requestedId?.toLowerCase() ?? randomUUID();
+      const description = request.body.description || undefined;
+      const alreadyCreated = async (existing?: StoredFundingVote) => {
+        if (
+          existing &&
+          existing.createdBy === request.username &&
+          existing.title === title &&
+          existing.description === description &&
+          existing.deadline === deadline &&
+          isDeepStrictEqual(existing.rule, rule)
+        ) {
+          return reply.send(await presentFundingVote(existing, []));
+        }
+        return reply.code(409).send({
+          message:
+            "This vote was already submitted with different details. Refresh the list before creating another vote.",
+        });
+      };
+      if (requestedId) {
+        const existing = await readFundingVote(voteDb, voteId);
+        if (existing) {
+          return alreadyCreated(existing);
+        }
+      }
       if (deadlinePassed(deadline)) {
         return reply.code(400).send({ message: "Choose a future cutoff." });
       }
-      const [fundingRequest, leads] = await Promise.all([
-        getAccessibleFundingRequest({
-          requestId,
-          username: request.username,
-          userRoles: new Set([
-            ...request.userRoles,
-            AppRoles.FUNDING_REQUEST_VIEW_ALL,
-          ]),
-          dynamoClient: db,
-          logger: request.log,
-          url: request.url,
-        }),
-        getLeads(),
-      ]);
-      if (
-        !fundingRequest.title.trim() ||
-        Buffer.byteLength(fundingRequest.title.trim()) > 256
-      ) {
-        return reply.code(409).send({
-          message: "The funding request title is too long for an election.",
-        });
-      }
+      const leads = await getLeads();
       const organizations = [...new Set(leads.map((lead) => lead.orgId))].sort(
         (first, second) => first.localeCompare(second, "en"),
       );
@@ -162,16 +166,10 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
           message: "The eligible roster must contain 1–64 organizations.",
         });
       }
-      const requestVersion =
-        fundingRequest.updatedAt ?? fundingRequest.createdAt;
       const vote: StoredFundingVote = {
-        voteId: fundingVoteIdFor(requestId, requestVersion),
-        requestId,
-        requestVersion,
-        title: fundingRequest.title,
-        description: fundingRequest.description,
-        amountCents: fundingRequest.requestedAmountCents,
-        requestingOrg: fundingRequest.orgId,
+        voteId,
+        title,
+        description,
         createdBy: request.username,
         createdAt: new Date().toISOString(),
         deadline,
@@ -182,9 +180,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
         phase: "registration",
       };
       if (!(await saveFundingVote(voteDb, vote))) {
-        return reply.code(409).send({
-          message: "This funding request version already has a vote.",
-        });
+        return alreadyCreated(await readFundingVote(voteDb, voteId));
       }
       return reply.code(201).send(await presentFundingVote(vote, []));
     }),
@@ -336,7 +332,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.code(400).send({ message: "Choose a future cutoff." });
       }
       const { voteId } = request.params;
-      const nextId = fundingVoteIdFor(voteId, "funding-vote-restart-v1");
+      const nextId = replacementVoteIdFor(voteId);
       for (let attempt = 0; attempt < 6; attempt++) {
         const vote = await readFundingVote(voteDb, voteId);
         if (!vote) {
@@ -365,9 +361,12 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
           });
         }
         const next: StoredFundingVote = {
-          ...vote,
           voteId: nextId,
           restartedFrom: voteId,
+          title: vote.title,
+          description: vote.description,
+          rule: vote.rule,
+          organizations: vote.organizations,
           createdBy: request.username,
           createdAt: new Date().toISOString(),
           deadline,

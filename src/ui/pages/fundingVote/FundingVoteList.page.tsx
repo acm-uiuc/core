@@ -14,13 +14,7 @@ import { AuthGuard } from "@ui/components/AuthGuard";
 import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
 import { useFundingVoteApi } from "./useFundingVoteApi";
 import { FundingVote } from "./types";
-import {
-  errorMessage,
-  formatCents,
-  formatDateTime,
-  orgName,
-  StatusBadge,
-} from "./shared";
+import { errorMessage, formatDateTime, StatusBadge } from "./shared";
 
 type VoteState = "voted" | "needs-vote" | "pending" | "missed" | "not-eligible";
 
@@ -96,24 +90,16 @@ export const FundingVoteListPage: React.FC = () => {
   const columns: Column<Row>[] = [
     {
       key: "title",
-      label: "Funding Request",
+      label: "Vote Title",
       isPrimaryColumn: true,
       render: ({ vote }) => (
         <Group gap="xs">
-          <Text fw={500}>{vote.title}</Text>
+          <Text fw={500} style={{ overflowWrap: "anywhere" }}>
+            {vote.title}
+          </Text>
           <StatusBadge vote={vote} />
         </Group>
       ),
-    },
-    {
-      key: "requestingOrg",
-      label: "Requested By",
-      render: ({ vote }) => orgName(vote.requestingOrg),
-    },
-    {
-      key: "amount",
-      label: "Amount",
-      render: ({ vote }) => formatCents(vote.amountCents),
     },
     {
       key: "closes",
@@ -203,7 +189,7 @@ export const FundingVoteListPage: React.FC = () => {
       <Container fluid>
         <Title>Funding Votes</Title>
         <Text size="sm" c="dimmed" mb="md">
-          Vote on funding requests. Click a request to vote or see its result.
+          Select a vote to participate or view its result.
         </Text>
         {error ? (
           <Alert color="red" icon={<IconAlertCircle />} title="Error">

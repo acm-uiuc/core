@@ -14,7 +14,29 @@ export const fundingVoteRule = z
   .refine(({ numerator, denominator }) => numerator <= denominator);
 
 export const fundingVoteCreate = z.object({
-  requestId: z.string().min(1).max(128),
+  voteId: z.uuidv4().optional(),
+  title: z
+    .string()
+    .trim()
+    .min(1, "Enter a vote title.")
+    .refine(
+      (title) => title.isWellFormed() && !/[\p{Cc}\p{Zl}\p{Zp}]/u.test(title),
+      "Enter a single-line vote title.",
+    )
+    .refine(
+      (title) => new TextEncoder().encode(title).length <= 256,
+      "Vote title must be at most 256 UTF-8 bytes.",
+    ),
+  description: z
+    .string()
+    .trim()
+    .refine(
+      (description) =>
+        description.isWellFormed() &&
+        new TextEncoder().encode(description).length <= 4096,
+      "Description must be valid text and at most 4,096 UTF-8 bytes.",
+    )
+    .optional(),
   deadline: z.iso.datetime().nullable(),
   rule: fundingVoteRule,
 });

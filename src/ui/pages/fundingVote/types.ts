@@ -1,4 +1,5 @@
 import { OrganizationId } from "@acm-uiuc/js-shared";
+import type { FundingVoteCreate } from "@common/types/fundingVote";
 
 export type BallotChoice = "yes" | "no" | "abstain";
 
@@ -27,7 +28,6 @@ export interface PassRule {
 
 export interface FundingVote {
   scheme: "acm-voting-v5";
-  requestId: string;
   proposalBinding: string;
   authorityUrl?: string;
   eligibleOrgs: OrganizationId[];
@@ -36,10 +36,6 @@ export interface FundingVote {
   restartedFrom?: string;
   title: string;
   description?: string;
-  /** Amount requested, in cents. */
-  amountCents: number;
-  /** The organization asking for the money. */
-  requestingOrg: OrganizationId;
   stage: VoteStage;
   /** SHA-256 fingerprint of the election definition. Voters save this to verify later. */
   fingerprint: string;
@@ -113,11 +109,7 @@ export const auditStatusMessages: Record<AuditStatus, string> = {
 export interface FundingVoteApi {
   listVotes: () => Promise<FundingVote[]>;
   register: (voteId: string, orgId: OrganizationId) => Promise<FundingVote>;
-  createFromRequest: (
-    requestId: string,
-    rule: PassRule,
-    deadline: string | null,
-  ) => Promise<FundingVote>;
+  createVote: (input: FundingVoteCreate) => Promise<FundingVote>;
   openVote: (voteId: string) => Promise<FundingVote>;
   restartVote: (
     voteId: string,

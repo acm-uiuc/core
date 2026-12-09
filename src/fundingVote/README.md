@@ -48,7 +48,7 @@ opening can be restarted by a manager using a new registration and deadline.
 If preparation is still pending after cutoff, **Retry Preparation** lets the
 worker record the expired vote before it can be restarted.
 
-Assign the existing Funding Vote Manager role in QA and use a test funding request.
+Assign the Funding Vote Manager role in QA and create a test vote with a title.
 The QA workflow exercises the actual browser Wasm module against the native service
 before deployment. Manual QA workflow runs also submit a synthetic sealed ballot to
 the deployed authority, wait for publication, and independently verify the tally.

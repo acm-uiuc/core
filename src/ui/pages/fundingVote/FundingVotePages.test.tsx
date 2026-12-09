@@ -54,10 +54,8 @@ vi.unmock("react-router-dom");
 const base = "/api/v1/fundingVotes";
 const vote: FundingVote = {
   voteId: "9810c3d0-e9c9-5086-8fc9-fff9be376452",
-  requestId: "request-1",
   title: "Robot parts",
-  amountCents: 45000,
-  requestingOrg: "S03",
+  description: "Buy replacement parts for the robotics workshop.",
   scheme: "acm-voting-v5",
   proposalBinding: "ab".repeat(32),
   fingerprint: "ca".repeat(32),
@@ -117,13 +115,14 @@ describe("Funding vote list", () => {
     const user = userEvent.setup();
     renderAt("/fundingVote");
     const row = (await screen.findByText(vote.title)).closest("tr")!;
-    expect(within(row).getByText("$450")).toBeInTheDocument();
+    expect(screen.getByText("Vote Title")).toBeInTheDocument();
     expect(within(row).getByText("Not voted yet")).toBeInTheDocument();
     await user.click(within(row).getByRole("button", { name: "Vote" }));
     expect(
       await screen.findByRole("button", { name: "Yes" }),
     ).toBeInTheDocument();
     expect(core.get).toHaveBeenCalledWith(base);
+    expect(screen.getByText(vote.description!)).toBeInTheDocument();
     expect(core.get).toHaveBeenCalledWith(apiPath);
   });
 
@@ -151,7 +150,7 @@ describe("Funding vote detail", () => {
     ballots.localBallots.mockReturnValue([ballot]);
     renderAt(detailPath);
     expect(
-      await screen.findByText(/Only leads of the participating/),
+      await screen.findByText(/Only leads of participating/),
     ).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
     expect(
@@ -267,7 +266,7 @@ describe("Manage funding votes", () => {
     ).toBeNull();
   });
 
-  it("starts registration from a funding request with the default rule", async () => {
+  it("starts registration with a required title and optional description", async () => {
     const user = userEvent.setup();
     guard.manage = true;
     core.post.mockResolvedValue({ data: { ...vote, stage: "registration" } });
@@ -275,15 +274,22 @@ describe("Manage funding votes", () => {
 
     await user.click(screen.getByRole("button", { name: "Create Vote" }));
     const dialog = within(await screen.findByRole("dialog"));
-    await user.type(
-      dialog.getByRole("textbox", { name: "Funding request ID" }),
-      vote.requestId,
-    );
-    await user.click(
-      dialog.getByRole("button", { name: "Start Registration" }),
-    );
+    const start = dialog.getByRole("button", { name: "Start Registration" });
+    const title = dialog.getByRole("textbox", { name: "Vote Title" });
+    const description = dialog.getByRole("textbox", {
+      name: "Description (optional)",
+    });
+    expect(start).toBeDisabled();
+    await user.type(title, " ");
+    expect(start).toBeDisabled();
+    await user.type(title, vote.title);
+    expect(start).toBeEnabled();
+    await user.type(description, vote.description!);
+    await user.click(start);
     expect(core.post).toHaveBeenCalledExactlyOnceWith(base, {
-      requestId: vote.requestId,
+      voteId: expect.any(String),
+      title: vote.title,
+      description: vote.description,
       rule: vote.rule,
       deadline: null,
     });

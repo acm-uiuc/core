@@ -50,7 +50,6 @@ import {
   describeRuleDetail,
   downloadJson,
   errorMessage,
-  formatCents,
   formatDateTime,
   HashField,
   orgName,
@@ -108,7 +107,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
   if (!orgId || !eligibleOrgs.includes(orgId)) {
     return (
       <Text c="dimmed">
-        Only leads of the participating organizations can vote on this request.
+        Only leads of participating organizations can cast a ballot.
       </Text>
     );
   }
@@ -434,7 +433,7 @@ export const ResultSection: React.FC<{
     if (parsed.proof.voteId !== vote.voteId) {
       setReport(null);
       setError(
-        `That proof is for a different request ("${parsed.proof.title}"). Open that request to check it.`,
+        `That proof is for a different vote ("${parsed.proof.title}"). Open that vote to check it.`,
       );
       return;
     }
@@ -460,7 +459,7 @@ export const ResultSection: React.FC<{
         <div>
           <Title order={3}>{passed ? "Approved" : "Not approved"}</Title>
           <Text size="sm" c="dimmed">
-            This funding request {passed ? "passed" : "did not pass"} the vote.
+            The proposal {passed ? "passed" : "did not pass"}.
           </Text>
         </div>
       </Group>
@@ -597,16 +596,16 @@ export const FundingVoteDetailPage: React.FC = () => {
           <Stack gap="lg">
             <Stack gap={4}>
               <Group gap="sm">
-                <Title>{vote.title}</Title>
+                <Title style={{ overflowWrap: "anywhere" }}>{vote.title}</Title>
                 <StatusBadge vote={vote} />
               </Group>
-              <Text size="xl" fw={600}>
-                {formatCents(vote.amountCents)}{" "}
-                <Text span size="md" fw={400} c="dimmed">
-                  requested by {orgName(vote.requestingOrg)}
+              {vote.description && (
+                <Text
+                  style={{ whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}
+                >
+                  {vote.description}
                 </Text>
-              </Text>
-              {vote.description && <Text>{vote.description}</Text>}
+              )}
               <Text size="sm" c="dimmed">
                 {vote.stage === "open"
                   ? vote.deadline

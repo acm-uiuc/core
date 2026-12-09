@@ -16,13 +16,6 @@ import { FundingVote, PassRule, ProofOfVote } from "./types";
 export const orgName = (orgId: OrganizationId | string) =>
   Organizations[orgId as OrganizationId]?.name ?? orgId;
 
-export const formatCents = (cents: number) =>
-  (cents / 100).toLocaleString("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: cents % 100 === 0 ? 0 : 2,
-  });
-
 export const formatDateTime = (iso: string) =>
   new Date(iso).toLocaleString("en-US", {
     dateStyle: "medium",

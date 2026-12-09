@@ -17,13 +17,9 @@ import {
 
 export interface StoredFundingVote {
   voteId: string;
-  requestId: string;
-  requestVersion: string;
   restartedFrom?: string;
   title: string;
   description?: string;
-  amountCents: number;
-  requestingOrg: OrganizationId;
   createdAt: string;
   createdBy: string;
   deadline: string | null;
@@ -32,13 +28,20 @@ export interface StoredFundingVote {
   commitments: Partial<Record<OrganizationId, string>>;
   revision: number;
   phase: "registration" | "preparing" | "expired";
+  // Older records need these fields to reproduce their published binding.
+  requestId?: string;
+  requestVersion?: string;
+  amountCents?: number;
+  requestingOrg?: OrganizationId;
 }
 
 export const voteDigest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-export const fundingVoteIdFor = (requestId: string, requestVersion: string) => {
-  const hex = voteDigest([requestId, requestVersion]).slice(0, 32).split("");
+export const replacementVoteIdFor = (voteId: string) => {
+  const hex = voteDigest([voteId, "funding-vote-restart-v1"])
+    .slice(0, 32)
+    .split("");
   hex[12] = "5";
   hex[16] = "8";
   const text = hex.join("");
@@ -51,18 +54,21 @@ export const fundingVoteIdFor = (requestId: string, requestVersion: string) => {
   ].join("-");
 };
 
-export const voteBinding = (vote: StoredFundingVote) =>
-  voteDigest([
-    "acm-core-funding-vote-v1",
-    vote.voteId,
-    vote.requestId,
-    vote.requestVersion,
-    vote.amountCents,
-    vote.requestingOrg,
-    vote.title,
-    vote.description ?? null,
-    vote.organizations,
-  ]);
+export const voteBinding = (vote: StoredFundingVote) => {
+  const proposal = [vote.title, vote.description ?? null, vote.organizations];
+  if (vote.requestId !== undefined) {
+    return voteDigest([
+      "acm-core-funding-vote-v1",
+      vote.voteId,
+      vote.requestId,
+      vote.requestVersion,
+      vote.amountCents,
+      vote.requestingOrg,
+      ...proposal,
+    ]);
+  }
+  return voteDigest(["acm-core-funding-vote-v2", vote.voteId, ...proposal]);
+};
 
 export const getVoteAuthority = () =>
   process.env.FUNDING_VOTE_AUTHORITY_URL?.replace(/\/$/, "");
@@ -165,13 +171,21 @@ export async function presentFundingVote(
   eligibleOrgs: OrganizationId[],
 ) {
   const status = await authorityStatus(vote);
-  const { commitments, revision: _revision, phase, ...publicVote } = vote;
+  const { commitments, phase } = vote;
   const stage =
     phase === "registration" && deadlinePassed(vote.deadline)
       ? "expired"
       : phase;
   return {
-    ...publicVote,
+    voteId: vote.voteId,
+    restartedFrom: vote.restartedFrom,
+    title: vote.title,
+    description: vote.description,
+    createdAt: vote.createdAt,
+    createdBy: vote.createdBy,
+    deadline: vote.deadline,
+    rule: vote.rule,
+    organizations: vote.organizations,
     scheme: "acm-voting-v5" as const,
     authorityUrl: getVoteAuthority(),
     proposalBinding: voteBinding(vote),

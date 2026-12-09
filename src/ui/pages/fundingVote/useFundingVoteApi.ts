@@ -54,9 +54,8 @@ export const useFundingVoteApi = (): FundingVoteApi => {
       resetRegistration: async (id, orgId) =>
         (await core.delete<FundingVote>(`${base}/${id}/registration/${orgId}`))
           .data,
-      createFromRequest: async (requestId, rule, deadline) =>
-        (await core.post<FundingVote>(base, { requestId, rule, deadline }))
-          .data,
+      createVote: async (input) =>
+        (await core.post<FundingVote>(base, input)).data,
       openVote: async (id) =>
         (await core.post<FundingVote>(`${base}/${id}/open`)).data,
       restartVote: async (id, deadline) =>
