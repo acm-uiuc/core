@@ -53,6 +53,8 @@ type Credential = { secret: string; organization: string; commitment: string };
 type EncryptedValue = { iv: string; ciphertext: string };
 
 const values = { yes: 1, no: 2, abstain: 3 };
+const maxProvingKeyBytes = 8_000_000;
+const maxElectionBytes = 1_000_000;
 const awardMethod = "verified-uniform-release-v5";
 const downloadLinkType = "application/vnd.acm.funding-vote-link+json";
 const suite = "acm-sealed-rsa3072-oaep-sha256-aes256gcm-v1";
@@ -116,7 +118,7 @@ const tasks = new Map<
   { resolve: (out: unknown) => void; reject: (err: Error) => void }
 >();
 
-function execute<T>(input: ProofInput): Promise<T> {
+function execute<T>(input: ProofInput, provingKey?: ArrayBuffer): Promise<T> {
   if (!worker) {
     worker = new Worker(new URL("./crypto.worker.ts", import.meta.url), {
       type: "module",
@@ -144,7 +146,7 @@ function execute<T>(input: ProofInput): Promise<T> {
   const id = ++nextRequest;
   return new Promise((resolve, reject) => {
     tasks.set(id, { resolve: (value) => resolve(value as T), reject });
-    worker?.postMessage({ id, input });
+    worker?.postMessage({ id, input, provingKey });
   });
 }
 
@@ -347,10 +349,42 @@ async function anonymousRequest(
   return response;
 }
 
-async function file(vote: FundingVote, name: string) {
+async function readFile(response: Response, maxBytes?: number) {
+  if (maxBytes === undefined || !response.body) {
+    return response.arrayBuffer();
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      size += value.length;
+      if (size > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw new Error("The voting file is too large.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const data = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    data.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return data.buffer;
+}
+
+async function file(vote: FundingVote, name: string, maxBytes?: number) {
   const response = await anonymousRequest(vote, `files/${name}?direct=1`);
   if (response.headers.get("Content-Type") !== downloadLinkType) {
-    return response.arrayBuffer();
+    return readFile(response, maxBytes);
   }
 
   // A separate request preserves the portal origin for S3's CORS check.
@@ -372,7 +406,7 @@ async function file(vote: FundingVote, name: string) {
   if (!fileResponse.ok) {
     throw new Error("Could not download the voting file.");
   }
-  return fileResponse.arrayBuffer();
+  return readFile(fileResponse, maxBytes);
 }
 const parseFile = <T>(value: ArrayBuffer): T =>
   JSON.parse(decoder.decode(value)) as T;
@@ -446,6 +480,54 @@ async function manifestAt(
   return manifest;
 }
 
+type PreparedAuthorization = { manifest: Manifest; provingKey: ArrayBuffer };
+let preparedAuthorization:
+  | { id: string; result: Promise<PreparedAuthorization> }
+  | undefined;
+
+function prepareAuthorization(vote: FundingVote) {
+  const id = JSON.stringify([
+    vote.authorityUrl,
+    vote.voteId,
+    vote.fingerprint,
+    vote.proposalBinding,
+  ]);
+  if (preparedAuthorization?.id === id) {
+    return preparedAuthorization.result;
+  }
+  const result: Promise<PreparedAuthorization> = (async () => {
+    const manifest = await manifestAt(vote, vote.fingerprint, (name) =>
+      file(vote, name, maxElectionBytes),
+    );
+    const hash = manifest.proving_key_sha256?.authorization;
+    if (!isHex(hash, 32)) {
+      throw new Error("The election does not have a valid proving-key digest.");
+    }
+    const provingKey = await file(vote, "authorization.pk", maxProvingKeyBytes);
+    await execute(
+      { op: "prepare_authorization_key", key_sha256: hash },
+      provingKey,
+    );
+    return { manifest, provingKey };
+  })().catch((error) => {
+    if (preparedAuthorization?.result === result) {
+      preparedAuthorization = undefined;
+    }
+    throw error;
+  });
+  preparedAuthorization = { id, result };
+  return result;
+}
+
+export async function preloadBallot(
+  vote: FundingVote,
+  org: FundingVoteOrganizationId,
+) {
+  if (localStorage.getItem(storage(vote.voteId, "credential", org)) !== null) {
+    await prepareAuthorization(vote);
+  }
+}
+
 async function seal(manifest: Manifest, fingerprint: string, opening: Opening) {
   const id = await receipt(fingerprint, opening.ballot);
   const rsa = await crypto.subtle.importKey(
@@ -501,46 +583,54 @@ export async function submitBallot(
   const key = storage(vote.voteId, "packet", org);
   return navigator.locks.request(key, async () => {
     const rootFingerprint = vote.fingerprint;
-    const manifest = await manifestAt(vote, rootFingerprint);
-    let pending = await readPendingBallot(key);
-    if (!pending) {
-      const wallet = await readCredential(
-        storage(vote.voteId, "credential", org),
-      );
-      if (!wallet || !manifest.spec.credentials.includes(wallet.commitment)) {
+    const existing = await readPendingBallot(key);
+    if (existing) {
+      if (
+        existing.packet.fingerprint !== rootFingerprint ||
+        typeof existing.choice === "string" ||
+        (await decryptLocalValue<BallotChoice>(key, existing.choice)) !== choice
+      ) {
         throw new Error(
-          "This device does not hold the registered voting credential.",
+          "Retry the exact ballot already prepared on this device.",
         );
       }
-      const authorizationPk = await file(vote, "authorization.pk");
-      if (
-        (await digest(new Uint8Array(authorizationPk))) !==
-        manifest.proving_key_sha256.authorization
-      ) {
-        throw new Error("The browser received the wrong proving key.");
-      }
-      const opening = await execute<Opening>({
+      return submitPendingBallot(
+        vote,
+        org,
+        existing,
+        await manifestAt(vote, rootFingerprint),
+      );
+    }
+
+    const wallet = await readCredential(
+      storage(vote.voteId, "credential", org),
+    );
+    const authorization = wallet && (await prepareAuthorization(vote));
+    if (
+      !wallet ||
+      !authorization ||
+      !authorization.manifest.spec.credentials.includes(wallet.commitment)
+    ) {
+      throw new Error(
+        "This device does not hold the registered voting credential.",
+      );
+    }
+    const { manifest, provingKey } = authorization;
+    const opening = await execute<Opening>(
+      {
         op: "authorize",
         ...engineContext(manifest),
         wallet: { organization: wallet.organization, secret: wallet.secret },
         code: values[choice],
-        proving_key: hex(authorizationPk),
-      });
-      pending = {
-        choice: await encryptLocalValue(key, choice),
-        packet: await seal(manifest, rootFingerprint, opening),
-      };
-      write(key, pending);
-    }
-    if (
-      pending.packet.fingerprint !== rootFingerprint ||
-      typeof pending.choice === "string" ||
-      (await decryptLocalValue<BallotChoice>(key, pending.choice)) !== choice
-    ) {
-      throw new Error(
-        "Retry the exact ballot already prepared on this device.",
-      );
-    }
+        key_sha256: manifest.proving_key_sha256.authorization,
+      },
+      provingKey,
+    );
+    const pending = {
+      choice: await encryptLocalValue(key, choice),
+      packet: await seal(manifest, rootFingerprint, opening),
+    };
+    write(key, pending);
     return submitPendingBallot(vote, org, pending, manifest);
   });
 }

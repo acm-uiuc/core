@@ -138,6 +138,29 @@ class AuthorityTests(unittest.TestCase):
             self.assertFalse(store.commit(vote_id, 0, {"phase": "open"}))
             self.assertEqual(store.read(vote_id)["phase"], "closing")
 
+    def test_submit_reuses_the_state_read_for_idempotency(self):
+        with TemporaryDirectory() as temp:
+            store = LocalStore(temp)
+            authority = Authority(store)
+            election = str(uuid4())
+            fingerprint = "a" * 64
+            files = {
+                name: store.put(election, name, b'{"entries":[]}')
+                for name in (
+                    "public/election.json", "public/capsule.bin", "public/board.json",
+                    "authority/secrets.json", "authority/state.json",
+                )
+            }
+            store.commit(election, None, {
+                "phase": "open", "deadline": None, "fingerprint": fingerprint,
+                "files": files, "outcome": None,
+            })
+            with patch.object(store, "get", wraps=store.get) as get, patch.object(
+                protocol, "submit", return_value={"receipt": "accepted"}
+            ):
+                self.assertEqual(authority.submit(election, {"fingerprint": fingerprint}), {"receipt": "accepted"})
+            self.assertEqual(get.call_args_list.count(call(files["authority/state.json"])), 1)
+
     def test_close_records_when_voting_stops_and_keeps_that_time_on_retry(self):
         cases = [
             (None, 1000.25, "1970-01-01T00:16:40.250Z"),

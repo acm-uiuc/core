@@ -15,6 +15,7 @@ use rand::rngs::OsRng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::HashSet;
 
 type Label=[Field;2];
@@ -25,7 +26,14 @@ fn encode_proving_key(key: &ProvingKey) -> Result<String> {
     Ok(hex::encode(bytes))
 }
 fn decode_proving_key(text: &str) -> Result<ProvingKey> {
+    decode_proving_key_with_hash(text, None)
+}
+
+fn decode_proving_key_with_hash(text: &str, expected_hash: Option<&str>) -> Result<ProvingKey> {
     let bytes = hex::decode(text)?;
+    if let Some(expected) = expected_hash {
+        ensure!(hex::encode(Sha256::digest(&bytes)) == expected, "The browser received the wrong proving key.");
+    }
     let mut remaining = bytes.strip_prefix(PK_UNCOMPRESSED)
         .ok_or_else(||anyhow::anyhow!("unsupported proving-key format"))?;
     // Checked deserialization retains curve, subgroup and canonical validation.
@@ -33,6 +41,10 @@ fn decode_proving_key(text: &str) -> Result<ProvingKey> {
     ensure!(remaining.is_empty(), "unexpected trailing proving-key bytes");
     ensure!(encode_proving_key(&key)? == text, "non-canonical proving key");
     Ok(key)
+}
+
+thread_local! {
+    static PREPARED_AUTHORIZATION_KEY: RefCell<Option<(String, ProvingKey)>> = const { RefCell::new(None) };
 }
 
 fn base()->Point {
@@ -196,6 +208,12 @@ pub fn execute(v:Value)->Result<Value>{
     if op=="base" {return Ok(json!({"base":encode(&base())}));}
     if op=="unused_credential" {return Ok(json!({"credential":encode(&random_field())}));}
     if op=="credential" {let secret=random_field();return Ok(json!({"wallet":Wallet{organization:"private client".into(),secret:encode(&secret)},"credential":encode(&credential(secret))}));}
+    if op == "prepare_authorization_key" {
+        let hash = text(&v, "key_sha256")?;
+        let key = decode_proving_key_with_hash(text(&v, "proving_key")?, Some(hash))?;
+        PREPARED_AUTHORIZATION_KEY.with(|cached| *cached.borrow_mut() = Some((hash.into(), key)));
+        return Ok(Value::Null);
+    }
     let spec:Spec=serde_json::from_value(v["spec"].clone())?;checked_spec(&spec)?;
     if op=="prepare" {
         let n=spec.credentials.len();
@@ -231,8 +249,19 @@ pub fn execute(v:Value)->Result<Value>{
             let wallet:Wallet=serde_json::from_value(v["wallet"].clone())?;let secret:Field=decode(&wallet.secret)?;
             ensure!(spec.credentials.contains(&encode(&credential(secret))),"unregistered credential");
             let code=v["code"].as_u64().ok_or_else(||anyhow::anyhow!("invalid choice"))?;ensure!((1..=3).contains(&code),"invalid choice");let r=random_scalar();
-            let pk=decode_proving_key(text(&v,"proving_key")?)?;
-            Ok(serde_json::to_value(prove_auth(&pk,Authorization{spec:spec.clone(),candidate:candidate(code,r,nullifier(spec.context(),secret)),default_commit:dc,active:true,secret,default_secret:Field::zero(),default_nonce:Field::zero(),code,r})?)?)
+            let authorization = Authorization{spec:spec.clone(),candidate:candidate(code,r,nullifier(spec.context(),secret)),default_commit:dc,active:true,secret,default_secret:Field::zero(),default_nonce:Field::zero(),code,r};
+            let opening = if let Some(hash) = v["key_sha256"].as_str() {
+                PREPARED_AUTHORIZATION_KEY.with(|cached| {
+                    let cached = cached.borrow();
+                    let (_, key) = cached.as_ref().filter(|(cached_hash, _)| cached_hash == hash)
+                        .ok_or_else(|| anyhow::anyhow!("The voting proving key has not been prepared."))?;
+                    prove_auth(key, authorization)
+                })?
+            } else {
+                let key = decode_proving_key(text(&v, "proving_key")?)?;
+                prove_auth(&key, authorization)?
+            };
+            Ok(serde_json::to_value(opening)?)
         },
         "verify_openings"=>{
             let vk:VerifyingKey=decode(text(&v,"authorization_vk")?)?;let openings:Vec<Opening>=serde_json::from_value(v["openings"].clone())?;
@@ -289,6 +318,20 @@ mod key_tests {
         let new = encode_proving_key(&pk).unwrap();
         assert_eq!(encode(&decode_proving_key(&new).unwrap()), encode(&pk));
         assert!(decode_proving_key(&encode(&pk)).is_err());
+    }
+
+    #[test]
+    fn prepared_key_is_bound_to_its_digest_and_failed_preparation_keeps_it() {
+        let text = encode_proving_key(&key()).unwrap();
+        let hash = hex::encode(Sha256::digest(hex::decode(&text).unwrap()));
+        let request = json!({"op": "prepare_authorization_key", "key_sha256": hash, "proving_key": text});
+        execute(request.clone()).unwrap();
+        let mut invalid = request;
+        invalid["key_sha256"] = json!("00".repeat(32));
+        assert!(execute(invalid).is_err());
+        PREPARED_AUTHORIZATION_KEY.with(|cached| {
+            assert_eq!(cached.borrow().as_ref().unwrap().0, hash);
+        });
     }
     #[test]
     fn rejects_invalid_curve_point_in_uncompressed_key() {

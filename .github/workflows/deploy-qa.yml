@@ -83,7 +83,7 @@ jobs:
           node src/fundingVote/tests/browser_flow.mjs
         env:
           FUNDING_VOTE_NATIVE_BINARY: ${{ github.workspace }}/dist/fundingVote/voting-core
-          VOTE_TEST_WASM: ${{ github.workspace }}/src/ui/public/funding-vote/voting_engine.wasm
+          VOTE_TEST_WASM: ${{ github.workspace }}/src/ui/public/funding-vote/voting_engine_v2.wasm
           VOTE_TEST_PYTHON: python
           VOTE_TEST_MOCK_S3: "true"
 
@@ -168,7 +168,7 @@ jobs:
         run: |
           export VOTE_TEST_AUTHORITY_URL="$(terraform -chdir=terraform/envs/qa output -raw funding_vote_intake_url)"
           export VOTE_TEST_QUEUE_URL="$(terraform -chdir=terraform/envs/qa output -raw funding_vote_jobs_queue_url)"
-          export VOTE_TEST_WASM="$PWD/dist_ui/funding-vote/voting_engine.wasm"
+          export VOTE_TEST_WASM="$PWD/dist_ui/funding-vote/voting_engine_v2.wasm"
           node src/fundingVote/tests/browser_flow.mjs
 
       - name: Run live integration testing

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import {
   hasPendingBallot,
   localBallots,
+  preloadBallot,
   prepareCredential,
   recoverBallot,
   submitBallot,
@@ -29,6 +30,10 @@ const queueUrl = process.env.VOTE_TEST_QUEUE_URL;
 const simulatedStorage = "https://voting-files.example.test";
 const useSimulatedStorage = process.env.VOTE_TEST_MOCK_S3 === "true";
 let lostAcknowledgement;
+let submittedBallots = 0;
+let provingKeyRequests = 0;
+let corruptProvingKey = false;
+let failEngineLoad = false;
 
 function run(command, args, input, env = process.env) {
   const result = spawnSync(command, args, {
@@ -87,11 +92,22 @@ function lifecycle(command) {
 
 const hostFetch = globalThis.fetch;
 globalThis.fetch = async (address, options = {}) => {
-  if (address === "/funding-vote/voting_engine.wasm") {
+  if (address === "/funding-vote/voting_engine_v2.wasm") {
+    if (failEngineLoad) {
+      failEngineLoad = false;
+      return new Response(null, { status: 503 });
+    }
     return new Response(await readFile(wasmPath));
   }
   const url = new URL(address);
+  if (
+    url.origin !== simulatedStorage &&
+    /^\/elections\/[^/]+\/files\/authorization\.pk$/.test(url.pathname)
+  ) {
+    provingKeyRequests++;
+  }
   if (options.method === "POST") {
+    submittedBallots++;
     assert.equal(options.credentials, "omit");
     assert.equal(options.referrerPolicy, "no-referrer");
     assert.equal(new Headers(options.headers).has("Authorization"), false);
@@ -122,7 +138,11 @@ globalThis.fetch = async (address, options = {}) => {
     path: url.pathname + url.search,
     body: options.body,
   });
-  const response = new Response(Buffer.from(body, "base64"), {
+  const bytes = Buffer.from(body, "base64");
+  if (corruptProvingKey && url.pathname.endsWith("/authorization.pk")) {
+    bytes[0] ^= 1;
+  }
+  const response = new Response(bytes, {
     status,
     headers,
   });
@@ -191,7 +211,18 @@ globalThis.Worker = class {
         await this.ready;
         await self.onmessage({ data });
       } else {
-        const outcome = JSON.parse(run(nativeBinary, [], data.input));
+        let input = data.input;
+        if (data.provingKey) {
+          input = {
+            ...input,
+            proving_key: Buffer.from(data.provingKey).toString("hex"),
+          };
+          if (input.op === "authorize") {
+            // The native test shim uses a fresh process for each operation.
+            delete input.key_sha256;
+          }
+        }
+        const outcome = JSON.parse(run(nativeBinary, [], input));
         this.onmessage({ data: { id: data.id, value: outcome } });
       }
     } catch (error) {
@@ -238,6 +269,13 @@ try {
     "ciphertext",
     "iv",
   ]);
+  if (wasmPath) {
+    failEngineLoad = true;
+    await assert.rejects(
+      prepareCredential(voteId, org),
+      /engine could not be loaded/,
+    );
+  }
   const commitment = await prepareCredential(voteId, org);
   assert.equal(await prepareCredential(voteId, org), commitment);
   const savedWallet = JSON.parse(
@@ -272,6 +310,18 @@ try {
     proposalBinding: binding,
   };
   await assert.rejects(recoverBallot(vote, org), /no saved ballot/);
+  await preloadBallot(vote, "S01");
+  assert.equal(provingKeyRequests, 0);
+  if (!liveAuthorityUrl) {
+    corruptProvingKey = true;
+    await assert.rejects(preloadBallot(vote, org), /wrong proving key/);
+    corruptProvingKey = false;
+  }
+  const previousRequests = provingKeyRequests;
+  await Promise.all([preloadBallot(vote, org), preloadBallot(vote, org)]);
+  assert.equal(provingKeyRequests, previousRequests + 1);
+  assert.equal(submittedBallots, 0);
+
   let expectedAcknowledgement;
   if (liveAuthorityUrl) {
     const ballot = await submitBallot(vote, org, "yes");
@@ -282,6 +332,12 @@ try {
     assert.equal(hasPendingBallot(vote, org), true);
     expectedAcknowledgement = lostAcknowledgement;
   }
+  assert.equal(provingKeyRequests, previousRequests + 1);
+  assert.equal(submittedBallots, 1);
+  await assert.rejects(
+    preloadBallot({ ...vote, proposalBinding: "b2".repeat(32) }, org),
+    /does not match its saved fingerprint or configuration/,
+  );
   const savedBallot = JSON.parse(
     stored.get(`acm-funding-vote-v5:${voteId}:packet:${org}`),
   );

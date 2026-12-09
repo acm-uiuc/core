@@ -21,6 +21,7 @@ const ballots = vi.hoisted(() => ({
   downloadFundingVote: vi.fn(),
   hasPendingBallot: vi.fn(),
   localBallots: vi.fn(),
+  preloadBallot: vi.fn(),
   prepareCredential: vi.fn(),
   recoverBallot: vi.fn(),
   submitBallot: vi.fn(),
@@ -117,6 +118,7 @@ beforeEach(() => {
   }));
   ballots.localBallots.mockReturnValue([]);
   ballots.hasPendingBallot.mockReturnValue(false);
+  ballots.preloadBallot.mockResolvedValue(undefined);
 });
 
 describe("Funding vote list", () => {
@@ -246,6 +248,7 @@ describe("Funding vote detail", () => {
       screen.queryByRole("button", { name: "Download proof of vote" }),
     ).toBeNull();
     expect(ballots.submitBallot).not.toHaveBeenCalled();
+    expect(ballots.preloadBallot).not.toHaveBeenCalled();
   });
 
   it("sends only the organization's public commitment during registration", async () => {
@@ -264,6 +267,7 @@ describe("Funding vote detail", () => {
       await screen.findByRole("button", { name: "Credential registered" }),
     ).toBeDisabled();
     expect(ballots.prepareCredential).toHaveBeenCalledWith(vote.voteId, "S02");
+    expect(ballots.preloadBallot).not.toHaveBeenCalled();
     expect(core.put).toHaveBeenCalledWith(`${apiPath}/registration`, {
       orgId: "S02",
       commitment: vote.proposalBinding,
@@ -276,6 +280,8 @@ describe("Funding vote detail", () => {
     renderAt(detailPath);
 
     await user.click(await screen.findByRole("button", { name: "Yes" }));
+    expect(ballots.preloadBallot).toHaveBeenCalledWith(vote, "S02");
+    expect(ballots.submitBallot).not.toHaveBeenCalled();
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toHaveTextContent("Vote Yes");
     await user.click(
@@ -475,6 +481,7 @@ describe("Funding vote detail", () => {
       closed,
       "S02",
     );
+    expect(ballots.preloadBallot).not.toHaveBeenCalled();
     expect(ballots.submitBallot).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Yes" })).toBeNull();
   });

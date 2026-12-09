@@ -158,8 +158,24 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
   const [choice, setChoice] = useState<BallotChoice | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const ballot = myBallots.find((b) => b.orgId === orgId);
+  const eligible = orgId !== null && eligibleOrgs.includes(orgId);
+  const hasPending = eligible && !ballot && api.hasPendingBallot(vote, orgId);
 
-  if (!orgId || !eligibleOrgs.includes(orgId)) {
+  useEffect(() => {
+    if (
+      eligible &&
+      vote.stage === "open" &&
+      vote.registeredOrgs?.includes(orgId) &&
+      !ballot &&
+      !hasPending
+    ) {
+      // A failed preload can be retried when submitting the ballot.
+      void api.preloadBallot(vote, orgId).catch(() => {});
+    }
+  }, [api, ballot, eligible, hasPending, orgId, vote]);
+
+  if (!eligible) {
     return (
       <Stack gap="sm">
         <Text c="dimmed">
@@ -169,8 +185,6 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
       </Stack>
     );
   }
-
-  const ballot = myBallots.find((b) => b.orgId === orgId);
 
   const saveBallot = async (send: () => Promise<MyBallot>) => {
     setSubmitting(true);
@@ -225,7 +239,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
             counted.
           </Text>
         </>
-      ) : api.hasPendingBallot(vote, orgId) ? (
+      ) : hasPending ? (
         <Stack gap="sm">
           <Text>
             This device saved your confirmed ballot. Retry it to recover the

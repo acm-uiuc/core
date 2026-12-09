@@ -138,6 +138,10 @@ export interface FundingVoteApi {
     vote: FundingVote,
     orgId: FundingVoteOrganizationId,
   ) => boolean;
+  preloadBallot: (
+    vote: FundingVote,
+    org: FundingVoteOrganizationId,
+  ) => Promise<void>;
   recoverBallot: (
     voteId: string,
     orgId: FundingVoteOrganizationId,

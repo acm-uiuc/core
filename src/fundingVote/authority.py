@@ -55,13 +55,15 @@ class Authority:
         return {path: self.store.put(election, path, (root / path).read_bytes()) for path in paths}
 
     @contextmanager
-    def materialize(self, record, paths):
+    def materialize(self, record, paths, *, loaded=None):
+        loaded = loaded or {}
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             for name in paths:
                 path = root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(self.store.get(record["files"][name]))
+                key = record["files"][name]
+                path.write_bytes(loaded[key] if key in loaded else self.store.get(key))
             state_file = root / "authority/state.json"
             if state_file.is_file():
                 (root / "authority/checkpoint.json").write_bytes(state_file.read_bytes())
@@ -129,7 +131,9 @@ class Authority:
             common.require(record["phase"] != "expired", "voting never opened")
             fp = record["fingerprint"]
             common.require(isinstance(packet, dict) and packet.get("fingerprint") == fp, "wrong election fingerprint")
-            state = common.loads(self.store.get(record["files"]["authority/state.json"]))
+            state_key = record["files"]["authority/state.json"]
+            state_bytes = self.store.get(state_key)
+            state = common.loads(state_bytes)
             for entry in state["entries"]:
                 if entry["envelope_sha256"] == envelope:
                     return entry["acknowledgement"]
@@ -138,7 +142,7 @@ class Authority:
             with self.materialize(record, (
                 "public/election.json", "public/capsule.bin", "public/board.json",
                 "authority/secrets.json", "authority/state.json",
-            )) as root:
+            ), loaded={state_key: state_bytes}) as root:
                 ack = protocol.submit(root, fp, packet)
                 changed = self.save(election, root, ("authority/state.json",))
             if deadline is not None and time.time() >= deadline:

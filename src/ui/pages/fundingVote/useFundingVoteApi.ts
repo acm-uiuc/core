@@ -7,6 +7,7 @@ import {
   downloadFundingVote,
   hasPendingBallot,
   localBallots,
+  preloadBallot,
   prepareCredential,
   recoverBallot,
   submitBallot,
@@ -46,6 +47,7 @@ export const useFundingVoteApi = (): FundingVoteApi => {
       getMyBallots: async (vote) =>
         localBallots(vote.voteId, vote.organizations),
       hasPendingBallot,
+      preloadBallot,
       recoverBallot: async (id, org) => recoverBallot(await getVote(id), org),
       castBallot: async (id, org, choice) =>
         submitBallot(await getVote(id), org, choice),

@@ -6,9 +6,10 @@ type CryptoExports = {
 };
 
 let engine: Promise<CryptoExports> | undefined;
+let preparedKeyHash: string | undefined;
 
 async function loadEngine() {
-  const response = await fetch("/funding-vote/voting_engine.wasm", {
+  const response = await fetch("/funding-vote/voting_engine_v2.wasm", {
     credentials: "omit",
     mode: "same-origin",
     redirect: "error",
@@ -31,8 +32,7 @@ async function loadEngine() {
   return exports;
 }
 
-async function execute(input: unknown) {
-  const wasm = await (engine ??= loadEngine());
+function execute(wasm: CryptoExports, input: unknown) {
   const request = new TextEncoder().encode(JSON.stringify(input));
   const pointer = wasm.vote_alloc(request.length);
   let reply: { error?: string; value?: unknown };
@@ -61,9 +61,36 @@ async function execute(input: unknown) {
 
 self.onmessage = async ({
   data,
-}: MessageEvent<{ id: number; input: unknown }>) => {
+}: MessageEvent<{
+  id: number;
+  input: { op: string; key_sha256?: string };
+  provingKey?: ArrayBuffer;
+}>) => {
   try {
-    self.postMessage({ id: data.id, value: await execute(data.input) });
+    const wasm = await (engine ??= loadEngine().catch((error) => {
+      engine = undefined;
+      throw error;
+    }));
+    const { input, provingKey } = data;
+    const hash = input.key_sha256;
+    if (input.op === "prepare_authorization_key" && (!provingKey || !hash)) {
+      throw new Error("The voting proving key is missing.");
+    }
+    if (provingKey && hash && hash !== preparedKeyHash) {
+      execute(wasm, {
+        op: "prepare_authorization_key",
+        key_sha256: hash,
+        proving_key: Array.from(new Uint8Array(provingKey), (byte) =>
+          byte.toString(16).padStart(2, "0"),
+        ).join(""),
+      });
+      preparedKeyHash = hash;
+    }
+    self.postMessage({
+      id: data.id,
+      value:
+        input.op === "prepare_authorization_key" ? null : execute(wasm, input),
+    });
   } catch (error) {
     self.postMessage({
       id: data.id,

@@ -46,7 +46,7 @@ mod browser {
         let result = serde_json::from_slice::<Value>(input)
             .map_err(anyhow::Error::from)
             .and_then(|request| match request["op"].as_str() {
-                Some("credential" | "authorize" | "verify_openings" | "verify" | "evaluate") => {
+                Some("credential" | "prepare_authorization_key" | "authorize" | "verify_openings" | "verify" | "evaluate") => {
                     execute(request)
                 }
                 _ => anyhow::bail!("unsupported client operation"),
