@@ -216,19 +216,23 @@ async function status(id, phase) {
 
 try {
   const voteId = randomUUID();
-  const org = "S01";
+  const org = "tester:browser-test@illinois.edu";
   const legacyVoteId = randomUUID();
-  const legacyKey = `acm-funding-vote-v5:${legacyVoteId}:credential:${org}`;
+  const legacyOrg = "S01";
+  const legacyKey = `acm-funding-vote-v5:${legacyVoteId}:credential:${legacyOrg}`;
   const legacyCommitment = "f0".repeat(32);
   stored.set(
     legacyKey,
     JSON.stringify({
       secret: "01".repeat(32),
-      organization: org,
+      organization: legacyOrg,
       commitment: legacyCommitment,
     }),
   );
-  assert.equal(await prepareCredential(legacyVoteId, org), legacyCommitment);
+  assert.equal(
+    await prepareCredential(legacyVoteId, legacyOrg),
+    legacyCommitment,
+  );
   assert.deepEqual(Object.keys(JSON.parse(stored.get(legacyKey))).sort(), [
     "ciphertext",
     "iv",

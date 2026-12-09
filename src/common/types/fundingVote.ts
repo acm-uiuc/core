@@ -2,6 +2,16 @@ import * as z from "zod/v4";
 import { OrgUniqueId } from "./generic.js";
 
 export const maxVotingOrganizations = 64;
+export const fundingVoteTesterPrefix = "tester:";
+export const fundingVoteTesterId = z.templateLiteral([
+  fundingVoteTesterPrefix,
+  z.email(),
+]);
+export const fundingVoteOrganizationId = z.union([
+  OrgUniqueId,
+  fundingVoteTesterId,
+]);
+
 export const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
 
 export const fundingVoteRule = z
@@ -37,12 +47,20 @@ export const fundingVoteCreate = z.object({
       "Description must be valid text and at most 4,096 UTF-8 bytes.",
     )
     .optional(),
+  organizations: z
+    .array(fundingVoteOrganizationId)
+    .min(1, "Select at least one participating organization.")
+    .max(maxVotingOrganizations)
+    .refine(
+      (organizations) => new Set(organizations).size === organizations.length,
+      "Select each organization only once.",
+    ),
   deadline: z.iso.datetime().nullable(),
   rule: fundingVoteRule,
 });
 
 export const fundingVoteRegistration = z.object({
-  orgId: OrgUniqueId,
+  orgId: fundingVoteOrganizationId,
   commitment: sha256Hex,
 });
 
@@ -59,6 +77,15 @@ export const fundingVoteAuthorityStatus = z
       (phase === "expired") === (fingerprint === null) &&
       (phase === "tallied") === (outcome !== null),
   );
+
+export type FundingVoteOrganizationId = z.infer<
+  typeof fundingVoteOrganizationId
+>;
+
+export interface FundingVoteOrganizationOption {
+  orgId: FundingVoteOrganizationId;
+  canRepresent: boolean;
+}
 
 export type FundingVoteCreate = z.infer<typeof fundingVoteCreate>;
 export type FundingVoteRule = z.infer<typeof fundingVoteRule>;

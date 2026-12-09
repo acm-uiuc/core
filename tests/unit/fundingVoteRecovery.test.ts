@@ -18,12 +18,17 @@ const tableName = "test-funding-votes";
 const restartUrl = `/api/v1/fundingVotes/${voteId}/restart`;
 vi.stubEnv("FUNDING_VOTE_CORE_TABLE", tableName);
 vi.stubEnv("FUNDING_VOTE_AUTHORITY_URL", "https://votes.example.com");
+const testerEmail = "tester@illinois.edu";
+const tester = `tester:${testerEmail}`;
+vi.stubEnv("FUNDING_VOTE_TESTER_EMAIL", testerEmail);
 const app = await init();
 const database = mockClient(DynamoDBClient);
 const records = new Map<string, StoredFundingVote>();
+const votingLeads = new Map<string, string>();
 
 beforeEach(() => {
   records.clear();
+  votingLeads.clear();
   records.set(voteId, {
     voteId,
     requestId: "request-id",
@@ -46,7 +51,12 @@ beforeEach(() => {
   });
   database
     .on(QueryCommand, { TableName: genericConfig.SigInfoTableName })
-    .resolves({ Items: [] });
+    .callsFake(({ ExpressionAttributeValues }) => {
+      const username = votingLeads.get(
+        ExpressionAttributeValues?.[":leadName"]?.S ?? "",
+      );
+      return { Items: username ? [marshall({ username })] : [] };
+    });
   database.on(PutItemCommand, { TableName: tableName }).callsFake((input) => {
     const record = unmarshall(input.Item!) as StoredFundingVote;
     const previous = records.get(record.voteId);
@@ -81,17 +91,90 @@ const create = (payload: object, jwt = createJwt()) =>
     method: "POST",
     url: createUrl,
     headers: { authorization: `Bearer ${jwt}` },
-    payload: { rule: defaultRule, deadline: null, ...payload },
+    payload: {
+      rule: defaultRule,
+      deadline: null,
+      organizations: ["S01"],
+      ...payload,
+    },
   });
 
-const addVotingLead = () => {
-  database
-    .on(QueryCommand, {
-      TableName: genericConfig.SigInfoTableName,
-      ExpressionAttributeValues: { ":leadName": { S: "LEAD#S01" } },
-    })
-    .resolves({ Items: [marshall({ username: "voter@illinois.edu" })] });
-};
+const addVotingLead = (orgId = "S01", username = "voter@illinois.edu") =>
+  votingLeads.set(`LEAD#${orgId}`, username);
+
+test("shows the test seat to managers and identifies its representative", async () => {
+  addVotingLead();
+  const getOptions = (jwt: string) =>
+    app.inject({
+      method: "GET",
+      url: `${createUrl}/eligible-organizations`,
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+
+  const response = await getOptions(createJwt(undefined, ["0"], testerEmail));
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toEqual([
+    { orgId: "S01", canRepresent: false },
+    { orgId: tester, canRepresent: true },
+  ]);
+  expect(
+    (await getOptions(createJwt(undefined, ["1"], "voter@illinois.edu")))
+      .statusCode,
+  ).toBe(403);
+});
+
+test("requires a nonempty roster of distinct eligible organizations", async () => {
+  addVotingLead();
+  const title = "Approve workshop budget";
+  const responses = await Promise.all([
+    create({ title, organizations: undefined }),
+    create({ title, organizations: [] }),
+    create({ title, organizations: ["S01", "S01"] }),
+    create({ title, organizations: ["S01", "S02"] }),
+    create({ title, organizations: ["tester:someoneelse@illinois.edu"] }),
+  ]);
+  expect(responses.map((response) => response.statusCode)).toEqual([
+    400, 400, 400, 409, 409,
+  ]);
+  expect(records.size).toBe(1);
+});
+
+test("only the configured tester can register for the test seat when selected", async () => {
+  addVotingLead();
+  const testVote = await create({
+    title: "Test ballot",
+    organizations: [tester],
+  });
+  const orgVote = await create({ title: "Approve workshop budget" });
+  expect(testVote.statusCode).toBe(201);
+  expect(orgVote.statusCode).toBe(201);
+  const register = (id: string, username: string, orgId: string) =>
+    app.inject({
+      method: "PUT",
+      url: `${createUrl}/${id}/registration`,
+      headers: {
+        authorization: `Bearer ${createJwt(undefined, ["1"], username)}`,
+      },
+      payload: { orgId, commitment: "ab".repeat(32) },
+    });
+
+  const testId = testVote.json().voteId;
+  expect(
+    (await register(testId, "voter@illinois.edu", tester)).statusCode,
+  ).toBe(403);
+  expect((await register(testId, "voter@illinois.edu", "S01")).statusCode).toBe(
+    404,
+  );
+  expect(
+    (await register(orgVote.json().voteId, testerEmail, tester)).statusCode,
+  ).toBe(404);
+  const response = await register(testId, testerEmail, tester);
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toMatchObject({
+    organizations: [tester],
+    registeredOrgs: [tester],
+  });
+});
 
 test("creates independent votes with a title and optional description", async () => {
   addVotingLead();
@@ -119,22 +202,28 @@ test("creates independent votes with a title and optional description", async ()
 
 test("creates only one vote when submission is retried with the same ID", async () => {
   addVotingLead();
+  addVotingLead("S02");
   const input = {
     voteId: "365ad385-6588-44f8-a9b2-45de4dffd582",
+    organizations: ["S01", "S02"],
     title: "Approve workshop budget",
     description: "Allocate $150 for parts.",
   };
   const responses = await Promise.all([
     create(input),
-    create({ ...input, voteId: input.voteId.toUpperCase() }),
+    create({
+      ...input,
+      voteId: input.voteId.toUpperCase(),
+      organizations: ["S02", "S01"],
+    }),
   ]);
   expect(responses.map((response) => response.statusCode).sort()).toEqual([
     200, 201,
   ]);
   expect(responses[0].json()).toEqual(responses[1].json());
-  expect(
-    (await create({ ...input, title: "Different proposal" })).statusCode,
-  ).toBe(409);
+  expect((await create({ ...input, organizations: ["S02"] })).statusCode).toBe(
+    409,
+  );
   expect(records.size).toBe(2);
 });
 

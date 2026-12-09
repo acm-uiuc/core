@@ -1,5 +1,8 @@
-import { OrganizationId } from "@acm-uiuc/js-shared";
-import type { FundingVoteCreate } from "@common/types/fundingVote";
+import type {
+  FundingVoteCreate,
+  FundingVoteOrganizationOption,
+  FundingVoteOrganizationId,
+} from "@common/types/fundingVote";
 
 export type BallotChoice = "yes" | "no" | "abstain";
 
@@ -30,8 +33,8 @@ export interface FundingVote {
   scheme: "acm-voting-v5";
   proposalBinding: string;
   authorityUrl?: string;
-  eligibleOrgs: OrganizationId[];
-  registeredOrgs: OrganizationId[];
+  eligibleOrgs: FundingVoteOrganizationId[];
+  registeredOrgs: FundingVoteOrganizationId[];
   voteId: string;
   restartedFrom?: string;
   title: string;
@@ -44,7 +47,7 @@ export interface FundingVote {
   deadline: string | null;
   createdAt: string;
   createdBy: string;
-  organizations: OrganizationId[];
+  organizations: FundingVoteOrganizationId[];
   /** Only set once the vote is tallied. */
   outcome?: VoteOutcome;
 }
@@ -60,7 +63,7 @@ export interface BallotAcknowledgement {
 
 /** A ballot acknowledgement saved on this device for one organization. */
 export interface MyBallot {
-  orgId: OrganizationId;
+  orgId: FundingVoteOrganizationId;
   receipt: string;
   acknowledgement: BallotAcknowledgement;
   submittedAt: string;
@@ -108,7 +111,11 @@ export const auditStatusMessages: Record<AuditStatus, string> = {
 
 export interface FundingVoteApi {
   listVotes: () => Promise<FundingVote[]>;
-  register: (voteId: string, orgId: OrganizationId) => Promise<FundingVote>;
+  listEligibleOrganizations: () => Promise<FundingVoteOrganizationOption[]>;
+  register: (
+    voteId: string,
+    orgId: FundingVoteOrganizationId,
+  ) => Promise<FundingVote>;
   createVote: (input: FundingVoteCreate) => Promise<FundingVote>;
   openVote: (voteId: string) => Promise<FundingVote>;
   restartVote: (
@@ -117,17 +124,23 @@ export interface FundingVoteApi {
   ) => Promise<FundingVote>;
   resetRegistration: (
     voteId: string,
-    orgId: OrganizationId,
+    orgId: FundingVoteOrganizationId,
   ) => Promise<FundingVote>;
   downloadPublicRecord: (voteId: string) => Promise<void>;
   getVote: (voteId: string) => Promise<FundingVote>;
   /** Ballot acknowledgements for this vote saved on this device. */
-  getMyBallots: (voteId: string) => Promise<MyBallot[]>;
-  hasPendingBallot: (vote: FundingVote, orgId: OrganizationId) => boolean;
-  recoverBallot: (voteId: string, orgId: OrganizationId) => Promise<MyBallot>;
+  getMyBallots: (vote: FundingVote) => Promise<MyBallot[]>;
+  hasPendingBallot: (
+    vote: FundingVote,
+    orgId: FundingVoteOrganizationId,
+  ) => boolean;
+  recoverBallot: (
+    voteId: string,
+    orgId: FundingVoteOrganizationId,
+  ) => Promise<MyBallot>;
   castBallot: (
     voteId: string,
-    orgId: OrganizationId,
+    orgId: FundingVoteOrganizationId,
     choice: BallotChoice,
   ) => Promise<MyBallot>;
   closeVote: (voteId: string) => Promise<FundingVote>;

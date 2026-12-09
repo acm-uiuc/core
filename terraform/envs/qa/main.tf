@@ -52,6 +52,9 @@ locals {
   }
   DynamoReplicationRegions = toset(["us-west-2"])
   deployment_env           = "dev"
+  voting_test_environment = {
+    FUNDING_VOTE_TESTER_EMAIL = "tairanm2@illinois.edu"
+  }
 }
 
 module "dynamo" {
@@ -122,7 +125,7 @@ module "lambdas" {
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
   AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : module.funding_vote.core_policy }
-  AdditionalApiEnvironment         = module.funding_vote.core_environment
+  AdditionalApiEnvironment         = merge(module.funding_vote.core_environment, local.voting_test_environment)
 }
 
 module "frontend" {
@@ -168,7 +171,7 @@ module "lambdas_usw2" {
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
   AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : module.funding_vote.core_policy }
-  AdditionalApiEnvironment         = module.funding_vote.core_environment
+  AdditionalApiEnvironment         = merge(module.funding_vote.core_environment, local.voting_test_environment)
 }
 
 module "sqs_queues_usw2" {

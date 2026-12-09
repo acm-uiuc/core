@@ -43,7 +43,7 @@ export const FundingVoteListPage: React.FC = () => {
       try {
         const votes = await api.listVotes();
         const ballots = await Promise.all(
-          votes.map((v) => api.getMyBallots(v.voteId)),
+          votes.map((v) => api.getMyBallots(v)),
         );
         const result = votes.map((vote, i): Row => {
           const eligible = vote.eligibleOrgs ?? [];

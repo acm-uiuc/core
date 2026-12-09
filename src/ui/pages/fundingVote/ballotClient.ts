@@ -1,4 +1,4 @@
-import type { OrganizationId } from "@acm-uiuc/js-shared";
+import type { FundingVoteOrganizationId } from "@common/types/fundingVote";
 import type {
   AuditReport,
   AuditStatus,
@@ -144,8 +144,11 @@ function execute<T>(input: ProofInput): Promise<T> {
   });
 }
 
-const storage = (voteId: string, kind: string, org: OrganizationId) =>
-  `acm-funding-vote-v5:${voteId}:${kind}:${org}`;
+const storage = (
+  voteId: string,
+  kind: string,
+  org: FundingVoteOrganizationId,
+) => `acm-funding-vote-v5:${voteId}:${kind}:${org}`;
 const read = <T>(key: string): T | undefined => {
   const value = localStorage.getItem(key);
   return value === null ? undefined : (JSON.parse(value) as T);
@@ -254,7 +257,10 @@ async function readPendingBallot(key: string) {
   return pending;
 }
 
-export async function prepareCredential(voteId: string, org: OrganizationId) {
+export async function prepareCredential(
+  voteId: string,
+  org: FundingVoteOrganizationId,
+) {
   const key = storage(voteId, "credential", org);
   return navigator.locks.request(key, async () => {
     const previous = await readCredential(key);
@@ -275,13 +281,19 @@ export async function prepareCredential(voteId: string, org: OrganizationId) {
   });
 }
 
-export const localBallots = (voteId: string, organizations: OrganizationId[]) =>
+export const localBallots = (
+  voteId: string,
+  organizations: FundingVoteOrganizationId[],
+) =>
   organizations.flatMap((org) => {
     const ballot = read<MyBallot>(storage(voteId, "receipt", org));
     return ballot ? [ballot] : [];
   });
 
-export function hasPendingBallot(vote: FundingVote, org: OrganizationId) {
+export function hasPendingBallot(
+  vote: FundingVote,
+  org: FundingVoteOrganizationId,
+) {
   try {
     const pending = read<Pending>(storage(vote.voteId, "packet", org));
     return pending?.packet?.fingerprint === vote.fingerprint;
@@ -475,7 +487,7 @@ async function seal(manifest: Manifest, fingerprint: string, opening: Opening) {
 
 export async function submitBallot(
   vote: FundingVote,
-  org: OrganizationId,
+  org: FundingVoteOrganizationId,
   choice: BallotChoice,
 ) {
   const key = storage(vote.voteId, "packet", org);
@@ -525,7 +537,10 @@ export async function submitBallot(
   });
 }
 
-export async function recoverBallot(vote: FundingVote, org: OrganizationId) {
+export async function recoverBallot(
+  vote: FundingVote,
+  org: FundingVoteOrganizationId,
+) {
   const key = storage(vote.voteId, "packet", org);
   return navigator.locks.request(key, async () => {
     const pending = await readPendingBallot(key);
@@ -539,7 +554,7 @@ export async function recoverBallot(vote: FundingVote, org: OrganizationId) {
 
 async function submitPendingBallot(
   vote: FundingVote,
-  org: OrganizationId,
+  org: FundingVoteOrganizationId,
   pending: Pending,
   manifest: Manifest,
 ) {

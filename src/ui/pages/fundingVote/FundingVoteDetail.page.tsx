@@ -32,7 +32,7 @@ import {
   IconUpload,
 } from "@tabler/icons-react";
 import { useNavigate, useParams } from "react-router-dom";
-import { OrganizationId } from "@acm-uiuc/js-shared";
+import type { FundingVoteOrganizationId } from "@common/types/fundingVote";
 import { AuthGuard } from "@ui/components/AuthGuard";
 import { useFundingVoteApi } from "./useFundingVoteApi";
 import {
@@ -80,7 +80,7 @@ export const makeProof = (
 interface VoteSectionProps {
   vote: FundingVote;
   api: FundingVoteApi;
-  eligibleOrgs: OrganizationId[];
+  eligibleOrgs: FundingVoteOrganizationId[];
   /** Acknowledgements for the user's organizations saved on this device. */
   myBallots: MyBallot[];
   onBallotsChanged: (ballots: MyBallot[]) => void;
@@ -95,7 +95,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
   onBallotsChanged,
   onVoteChanged,
 }) => {
-  const [orgId, setOrgId] = useState<OrganizationId | null>(
+  const [orgId, setOrgId] = useState<FundingVoteOrganizationId | null>(
     eligibleOrgs.find((o) => !myBallots.some((b) => b.orgId === o)) ??
       eligibleOrgs[0] ??
       null,
@@ -121,7 +121,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
       const ballot = await send();
       onBallotsChanged([...myBallots, ballot]);
     } catch (e) {
-      const latest = await api.getMyBallots(vote.voteId).catch(() => myBallots);
+      const latest = await api.getMyBallots(vote).catch(() => myBallots);
       if (latest.some((b) => b.orgId === orgId)) {
         onBallotsChanged(latest);
       } else {
@@ -143,7 +143,9 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
             label: `${orgName(id)}${myBallots.some((b) => b.orgId === id) ? " (already voted)" : ""}`,
           }))}
           value={orgId}
-          onChange={(value) => setOrgId(value as OrganizationId | null)}
+          onChange={(value) =>
+            setOrgId(value as FundingVoteOrganizationId | null)
+          }
           allowDeselect={false}
           maw={400}
         />
@@ -555,7 +557,7 @@ export const FundingVoteDetailPage: React.FC = () => {
       api
         .getVote(voteId)
         .then(async (v) => {
-          const ballots = await api.getMyBallots(voteId);
+          const ballots = await api.getMyBallots(v);
           if (!cancelled) {
             setVote(v);
             setMyBallots(ballots);

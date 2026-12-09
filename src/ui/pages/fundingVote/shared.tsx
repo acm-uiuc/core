@@ -11,10 +11,16 @@ import {
 } from "@mantine/core";
 import { IconCheck, IconCopy } from "@tabler/icons-react";
 import { OrganizationId, Organizations } from "@acm-uiuc/js-shared";
+import {
+  fundingVoteTesterPrefix,
+  type FundingVoteOrganizationId,
+} from "@common/types/fundingVote";
 import { FundingVote, PassRule, ProofOfVote } from "./types";
 
-export const orgName = (orgId: OrganizationId | string) =>
-  Organizations[orgId as OrganizationId]?.name ?? orgId;
+export const orgName = (orgId: FundingVoteOrganizationId) =>
+  orgId.startsWith(fundingVoteTesterPrefix)
+    ? `Tester (${orgId.slice(fundingVoteTesterPrefix.length)})`
+    : (Organizations[orgId as OrganizationId]?.name ?? orgId);
 
 export const formatDateTime = (iso: string) =>
   new Date(iso).toLocaleString("en-US", {

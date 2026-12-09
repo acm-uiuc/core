@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { AllOrganizationIdList } from "@acm-uiuc/js-shared";
+import type { FundingVoteOrganizationOption } from "@common/types/fundingVote";
 import { isAxiosError } from "axios";
 import { useApi } from "@ui/util/api";
 import { FundingVote, FundingVoteApi } from "./types";
@@ -37,7 +37,14 @@ export const useFundingVoteApi = (): FundingVoteApi => {
           throw error;
         }
       },
-      getMyBallots: async (id) => localBallots(id, [...AllOrganizationIdList]),
+      listEligibleOrganizations: async () =>
+        (
+          await core.get<FundingVoteOrganizationOption[]>(
+            `${base}/eligible-organizations`,
+          )
+        ).data,
+      getMyBallots: async (vote) =>
+        localBallots(vote.voteId, vote.organizations),
       hasPendingBallot,
       recoverBallot: async (id, org) => recoverBallot(await getVote(id), org),
       castBallot: async (id, org, choice) =>

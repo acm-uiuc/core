@@ -12,6 +12,7 @@ import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import {
   fundingVoteAuthorityStatus,
+  type FundingVoteOrganizationId,
   type FundingVoteRule,
 } from "common/types/fundingVote.js";
 
@@ -24,8 +25,8 @@ export interface StoredFundingVote {
   createdBy: string;
   deadline: string | null;
   rule: FundingVoteRule;
-  organizations: OrganizationId[];
-  commitments: Partial<Record<OrganizationId, string>>;
+  organizations: FundingVoteOrganizationId[];
+  commitments: Partial<Record<FundingVoteOrganizationId, string>>;
   revision: number;
   phase: "registration" | "preparing" | "expired";
   // Older records need these fields to reproduce their published binding.
@@ -168,7 +169,7 @@ export async function authorityStatus(vote: StoredFundingVote) {
 
 export async function presentFundingVote(
   vote: StoredFundingVote,
-  eligibleOrgs: OrganizationId[],
+  eligibleOrgs: FundingVoteOrganizationId[],
 ) {
   const status = await authorityStatus(vote);
   const { commitments, phase } = vote;
@@ -214,9 +215,9 @@ export async function notifyFundingVote(
           request: {
             title: vote.title,
             roster_size: vote.organizations.length,
-            commitments: Object.values(vote.commitments).sort((first, second) =>
-              first.localeCompare(second, "en"),
-            ),
+            commitments: Object.values(vote.commitments)
+              .filter((commitment) => commitment !== undefined)
+              .sort((first, second) => first.localeCompare(second, "en")),
             deadline: vote.deadline
               ? Math.floor(Date.parse(vote.deadline) / 1000)
               : null,

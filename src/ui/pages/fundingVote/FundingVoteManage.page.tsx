@@ -1,5 +1,4 @@
 import React, { useEffect, useState } from "react";
-import type { OrganizationId } from "@acm-uiuc/js-shared";
 import {
   Accordion,
   Alert,
@@ -8,6 +7,8 @@ import {
   Group,
   Loader,
   Modal,
+  MultiSelect,
+  Pill,
   Stack,
   Select,
   Text,
@@ -19,6 +20,11 @@ import {
 } from "@mantine/core";
 import { IconAlertCircle, IconEye } from "@tabler/icons-react";
 import { useNavigate } from "react-router-dom";
+import {
+  maxVotingOrganizations,
+  type FundingVoteOrganizationId,
+  type FundingVoteOrganizationOption,
+} from "@common/types/fundingVote";
 import { AuthGuard } from "@ui/components/AuthGuard";
 import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
 import { fundingVoteManagerRoles } from "./config";
@@ -34,7 +40,9 @@ export const FundingVoteManagePage: React.FC = () => {
   const [pending, setPending] = useState<FundingVote | null>(null);
   const [working, setWorking] = useState(false);
   const [resetVote, setResetVote] = useState<FundingVote | null>(null);
-  const [resetOrg, setResetOrg] = useState<OrganizationId | null>(null);
+  const [resetOrg, setResetOrg] = useState<FundingVoteOrganizationId | null>(
+    null,
+  );
   const [creating, setCreating] = useState(false);
   const [restartingVote, setRestartingVote] = useState<FundingVote | null>(
     null,
@@ -43,6 +51,12 @@ export const FundingVoteManagePage: React.FC = () => {
   const [creationVoteId, setCreationVoteId] = useState("");
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
+  const [organizationOptions, setOrganizationOptions] = useState<
+    FundingVoteOrganizationOption[] | null
+  >(null);
+  const [organizations, setOrganizations] = useState<
+    FundingVoteOrganizationId[]
+  >([]);
   const [numerator, setNumerator] = useState<number | string>(1);
   const [denominator, setDenominator] = useState<number | string>(2);
   const [deadline, setDeadline] = useState("");
@@ -63,6 +77,29 @@ export const FundingVoteManagePage: React.FC = () => {
     return () => clearInterval(timer);
   }, [api]);
 
+  useEffect(() => {
+    if (!creating || restartingVote) {
+      return;
+    }
+    let active = true;
+    void api.listEligibleOrganizations().then(
+      (options) => {
+        if (active) {
+          setOrganizationOptions(options);
+        }
+      },
+      (error: unknown) => {
+        if (active) {
+          setOrganizationOptions([]);
+          setCreateError(errorMessage(error));
+        }
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [api, creating, restartingVote]);
+
   const openCreation = (previous: FundingVote | null = null) => {
     setRestartingVote(previous);
     if (!previous) {
@@ -70,6 +107,8 @@ export const FundingVoteManagePage: React.FC = () => {
     }
     setTitle("");
     setDescription("");
+    setOrganizationOptions(null);
+    setOrganizations([]);
     setNumerator(1);
     setDenominator(2);
     setDeadline("");
@@ -91,6 +130,7 @@ export const FundingVoteManagePage: React.FC = () => {
           voteId: creationVoteId,
           title: title.trim(),
           description: description.trim() || undefined,
+          organizations,
           rule: {
             numerator: Number(numerator),
             denominator: Number(denominator),
@@ -158,6 +198,12 @@ export const FundingVoteManagePage: React.FC = () => {
   };
 
   const restartedIds = new Set(votes?.map((vote) => vote.restartedFrom));
+  const organizationChoices = (organizationOptions ?? [])
+    .map(({ orgId }) => ({ value: orgId, label: orgName(orgId) }))
+    .sort((first, second) => first.label.localeCompare(second.label));
+  const representedOrganizations = (organizationOptions ?? [])
+    .filter(({ canRepresent }) => canRepresent)
+    .map(({ orgId }) => orgName(orgId));
 
   const columns: Column<FundingVote>[] = [
     {
@@ -312,6 +358,57 @@ export const FundingVoteManagePage: React.FC = () => {
                     setDescription(event.currentTarget.value)
                   }
                 />
+                <MultiSelect<FundingVoteOrganizationId>
+                  label="Participating organizations"
+                  description={
+                    representedOrganizations.length > 0
+                      ? `You can represent: ${representedOrganizations.join(", ")}`
+                      : undefined
+                  }
+                  placeholder={
+                    organizationOptions === null
+                      ? "Loading organizations…"
+                      : organizations.length === 0
+                        ? "Select organizations"
+                        : undefined
+                  }
+                  nothingFoundMessage="No eligible organizations found."
+                  data={organizationChoices}
+                  value={organizations}
+                  onChange={setOrganizations}
+                  disabled={organizationOptions === null || working}
+                  maxValues={maxVotingOrganizations}
+                  comboboxProps={{ withinPortal: false }}
+                  required
+                  searchable
+                  renderPill={({ option, onRemove, disabled }) => (
+                    <Pill
+                      radius="xs"
+                      withRemoveButton
+                      onRemove={onRemove}
+                      disabled={disabled}
+                      removeButtonProps={{
+                        "aria-hidden": false,
+                        "aria-label": `Remove ${option.label}`,
+                        disabled,
+                        tabIndex: 0,
+                      }}
+                      styles={{
+                        root: {
+                          paddingInlineStart: 0,
+                          paddingInlineEnd: "0.8em",
+                        },
+                        remove: {
+                          order: -1,
+                          marginInlineStart: 0,
+                          marginInlineEnd: "var(--mantine-spacing-xs)",
+                        },
+                      }}
+                    >
+                      {option.label}
+                    </Pill>
+                  )}
+                />
               </>
             )}
             <TextInput
@@ -366,7 +463,10 @@ export const FundingVoteManagePage: React.FC = () => {
             {createError && <Alert color="red">{createError}</Alert>}
             <Button
               loading={working}
-              disabled={!restartingVote && (!title.trim() || !denominator)}
+              disabled={
+                !restartingVote &&
+                (!title.trim() || !denominator || organizations.length === 0)
+              }
               onClick={() => void create()}
             >
               Start Registration
@@ -391,7 +491,9 @@ export const FundingVoteManagePage: React.FC = () => {
                 label: orgName(org),
               }))}
               value={resetOrg}
-              onChange={(value) => setResetOrg(value as OrganizationId | null)}
+              onChange={(value) =>
+                setResetOrg(value as FundingVoteOrganizationId | null)
+              }
             />
             <Button
               disabled={!resetOrg}

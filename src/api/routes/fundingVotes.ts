@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import type { OrganizationId } from "@acm-uiuc/js-shared";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import type { FastifyPluginAsync } from "fastify";
 import type { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
@@ -22,12 +21,15 @@ import {
 import rateLimiter from "api/plugins/rateLimiter.js";
 import { UnauthorizedError } from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
-import { OrgUniqueId } from "common/types/generic.js";
 import {
   fundingVoteCreate,
   fundingVoteId,
+  fundingVoteOrganizationId,
   fundingVoteRegistration,
-  maxVotingOrganizations,
+  fundingVoteTesterId,
+  fundingVoteTesterPrefix,
+  type FundingVoteOrganizationId,
+  type FundingVoteOrganizationOption,
 } from "common/types/fundingVote.js";
 
 const manager = AppRoles.FUNDING_VOTE_MANAGER;
@@ -61,16 +63,55 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
 
   const getLeads = () =>
     getAllVotingLeads({ dynamoClient: db, logger: fastify.log });
+  const testerEmail =
+    process.env.FUNDING_VOTE_TESTER_EMAIL?.trim().toLowerCase();
+  const tester =
+    fastify.runEnvironment === "dev" && testerEmail
+      ? fundingVoteTesterId.safeParse(
+          `${fundingVoteTesterPrefix}${testerEmail}`,
+        ).data
+      : undefined;
   const eligibleFor = (
     vote: StoredFundingVote,
-    eligible: Set<OrganizationId>,
+    eligible: Set<FundingVoteOrganizationId>,
   ) => vote.organizations.filter((org) => eligible.has(org));
-  const eligibleForUser = async (username: string) =>
-    new Set(
-      (await getLeads())
-        .filter((lead) => email(lead.username) === email(username))
+  type Leads = Awaited<ReturnType<typeof getLeads>>;
+  const availableOrganizations = (leads: Leads) => {
+    const organizations = new Set<FundingVoteOrganizationId>(
+      leads.map((lead) => lead.orgId),
+    );
+    if (tester) {
+      organizations.add(tester);
+    }
+    return organizations;
+  };
+  const leadOrganizations = (leads: Leads, username: string) => {
+    const userEmail = email(username);
+    const organizations = new Set<FundingVoteOrganizationId>(
+      leads
+        .filter((lead) => email(lead.username) === userEmail)
         .map((lead) => lead.orgId),
     );
+    if (tester && userEmail === testerEmail) {
+      organizations.add(tester);
+    }
+    return organizations;
+  };
+  const eligibleForUser = async (username: string) =>
+    leadOrganizations(await getLeads(), username);
+
+  router.get(
+    "/eligible-organizations",
+    { schema: schema([manager], {}), onRequest: fastify.authorizeFromSchema },
+    assertAuthenticated(async (request, reply) => {
+      const leads = await getLeads();
+      const represented = leadOrganizations(leads, request.username);
+      const options: FundingVoteOrganizationOption[] = [
+        ...availableOrganizations(leads),
+      ].map((orgId) => ({ orgId, canRepresent: represented.has(orgId) }));
+      return reply.send(options);
+    }),
+  );
 
   router.get(
     "",
@@ -128,6 +169,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
     assertAuthenticated(async (request, reply) => {
       const { voteId: requestedId, title, rule, deadline } = request.body;
       const voteId = requestedId?.toLowerCase() ?? randomUUID();
+      const organizations = [...request.body.organizations].sort();
       const description = request.body.description || undefined;
       const alreadyCreated = async (existing?: StoredFundingVote) => {
         if (
@@ -136,7 +178,8 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
           existing.title === title &&
           existing.description === description &&
           existing.deadline === deadline &&
-          isDeepStrictEqual(existing.rule, rule)
+          isDeepStrictEqual(existing.rule, rule) &&
+          isDeepStrictEqual(existing.organizations, organizations)
         ) {
           return reply.send(await presentFundingVote(existing, []));
         }
@@ -154,16 +197,11 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
       if (deadlinePassed(deadline)) {
         return reply.code(400).send({ message: "Choose a future cutoff." });
       }
-      const leads = await getLeads();
-      const organizations = [...new Set(leads.map((lead) => lead.orgId))].sort(
-        (first, second) => first.localeCompare(second, "en"),
-      );
-      if (
-        organizations.length < 1 ||
-        organizations.length > maxVotingOrganizations
-      ) {
+      const available = availableOrganizations(await getLeads());
+      if (organizations.some((orgId) => !available.has(orgId))) {
         return reply.code(409).send({
-          message: "The eligible roster must contain 1–64 organizations.",
+          message:
+            "A selected organization is no longer eligible. Reopen the form to refresh the list.",
         });
       }
       const vote: StoredFundingVote = {
@@ -245,7 +283,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
     "/:voteId/registration/:orgId",
     {
       schema: schema([manager], {
-        params: fundingVoteId.extend({ orgId: OrgUniqueId }),
+        params: fundingVoteId.extend({ orgId: fundingVoteOrganizationId }),
       }),
       onRequest: fastify.authorizeFromSchema,
     },

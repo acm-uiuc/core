@@ -10,6 +10,7 @@ import { FundingVoteListPage } from "./FundingVoteList.page";
 import { FundingVoteDetailPage, makeProof } from "./FundingVoteDetail.page";
 import { FundingVoteManagePage } from "./FundingVoteManage.page";
 import type { FundingVote, MyBallot } from "./types";
+import { orgName } from "./shared";
 
 const core = vi.hoisted(() => ({
   get: vi.fn(),
@@ -52,6 +53,7 @@ vi.unmock("@mantine/hooks");
 vi.unmock("react-router-dom");
 
 const base = "/api/v1/fundingVotes";
+const tester = "tester:tester@illinois.edu";
 const vote: FundingVote = {
   voteId: "9810c3d0-e9c9-5086-8fc9-fff9be376452",
   title: "Robot parts",
@@ -104,7 +106,15 @@ beforeEach(() => {
   vi.clearAllMocks();
   guard.manage = false;
   core.get.mockImplementation(async (path: string) => ({
-    data: path === base ? [vote] : vote,
+    data:
+      path === `${base}/eligible-organizations`
+        ? [
+            { orgId: "S01", canRepresent: false },
+            { orgId: tester, canRepresent: true },
+          ]
+        : path === base
+          ? [vote]
+          : vote,
   }));
   ballots.localBallots.mockReturnValue([]);
   ballots.hasPendingBallot.mockReturnValue(false);
@@ -266,7 +276,7 @@ describe("Manage funding votes", () => {
     ).toBeNull();
   });
 
-  it("starts registration with a required title and optional description", async () => {
+  it("starts registration with the organizations left in the multiselect", async () => {
     const user = userEvent.setup();
     guard.manage = true;
     core.post.mockResolvedValue({ data: { ...vote, stage: "registration" } });
@@ -283,13 +293,39 @@ describe("Manage funding votes", () => {
     await user.type(title, " ");
     expect(start).toBeDisabled();
     await user.type(title, vote.title);
+    expect(start).toBeDisabled();
+
+    const select = dialog.getByRole("combobox", {
+      name: "Participating organizations",
+    });
+    const represented = orgName(tester);
+    const other = orgName("S01");
+    expect(
+      await dialog.findByText(`You can represent: ${represented}`),
+    ).toBeVisible();
+
+    await user.type(select, other);
+    await user.keyboard("{ArrowDown}{Enter}");
+    await user.type(select, "Tester (");
+    await user.keyboard("{ArrowDown}{Enter}");
+    await user.click(
+      await dialog.findByRole("button", { name: `Remove ${other}` }),
+    );
+    expect(
+      dialog.queryByRole("button", { name: `Remove ${other}` }),
+    ).toBeNull();
+    expect(
+      dialog.getByRole("button", { name: `Remove ${represented}` }),
+    ).toBeVisible();
     expect(start).toBeEnabled();
+
     await user.type(description, vote.description!);
     await user.click(start);
     expect(core.post).toHaveBeenCalledExactlyOnceWith(base, {
       voteId: expect.any(String),
       title: vote.title,
       description: vote.description,
+      organizations: [tester],
       rule: vote.rule,
       deadline: null,
     });
