@@ -307,9 +307,12 @@ describe("Funding vote detail", () => {
       name: "Didn't vote? Verify the result another way",
     });
     expect(fallback).toHaveAttribute("aria-expanded", "false");
+    expect(
+      screen.queryByRole("textbox", { name: "Vote fingerprint" }),
+    ).toBeNull();
     await user.click(fallback);
     await user.type(
-      screen.getByRole("textbox", { name: "Vote fingerprint" }),
+      await screen.findByRole("textbox", { name: "Vote fingerprint" }),
       vote.fingerprint,
     );
     await user.click(screen.getByRole("button", { name: "Verify result" }));
