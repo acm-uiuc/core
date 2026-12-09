@@ -79,6 +79,59 @@ export const makeProof = (
 
 /* ----------------------------- Voting ----------------------------- */
 
+const VoteDownloads: React.FC<{
+  vote: FundingVote;
+  api: FundingVoteApi;
+  ballot?: MyBallot;
+}> = ({ vote, api, ballot }) => {
+  const [downloading, setDownloading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const recordAvailable = vote.stage === "tallied" && Boolean(vote.outcome);
+
+  if (!ballot && !recordAvailable) {
+    return null;
+  }
+
+  return (
+    <Stack gap="sm">
+      <Group role="group" aria-label="Vote downloads">
+        {ballot && (
+          <Button
+            leftSection={<IconDownload size={16} />}
+            onClick={() => {
+              const proof = makeProof(vote, ballot);
+              downloadJson(proofFilename(proof), proof);
+            }}
+          >
+            Download proof of vote
+          </Button>
+        )}
+        {recordAvailable && (
+          <Button
+            variant="default"
+            leftSection={<IconDownload size={16} />}
+            loading={downloading}
+            onClick={async () => {
+              setError(null);
+              setDownloading(true);
+              try {
+                await api.downloadPublicRecord(vote.voteId);
+              } catch (e) {
+                setError(errorMessage(e));
+              } finally {
+                setDownloading(false);
+              }
+            }}
+          >
+            Download public record
+          </Button>
+        )}
+      </Group>
+      {error && <Alert color="red">{error}</Alert>}
+    </Stack>
+  );
+};
+
 interface VoteSectionProps {
   vote: FundingVote;
   api: FundingVoteApi;
@@ -108,9 +161,12 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
 
   if (!orgId || !eligibleOrgs.includes(orgId)) {
     return (
-      <Text c="dimmed">
-        Only leads of participating organizations can cast a ballot.
-      </Text>
+      <Stack gap="sm">
+        <Text c="dimmed">
+          Only leads of participating organizations can cast a ballot.
+        </Text>
+        <VoteDownloads vote={vote} api={api} />
+      </Stack>
     );
   }
 
@@ -136,7 +192,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
   };
 
   return (
-    <Stack>
+    <Stack gap={ballot ? "sm" : "md"}>
       {eligibleOrgs.length > 1 && (
         <Select
           label="Voting for"
@@ -154,7 +210,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
       )}
 
       {ballot ? (
-        <Stack gap="sm">
+        <>
           <Alert
             color="green"
             icon={<IconCircleCheck />}
@@ -168,18 +224,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
             result is published, you can upload it here to check the vote was
             counted.
           </Text>
-          <Group>
-            <Button
-              leftSection={<IconDownload size={16} />}
-              onClick={() => {
-                const proof = makeProof(vote, ballot);
-                downloadJson(proofFilename(proof), proof);
-              }}
-            >
-              Download proof of vote
-            </Button>
-          </Group>
-        </Stack>
+        </>
       ) : api.hasPendingBallot(vote, orgId) ? (
         <Stack gap="sm">
           <Text>
@@ -280,6 +325,8 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
           )}
         </Stack>
       )}
+
+      <VoteDownloads vote={vote} api={api} ballot={ballot} />
 
       <Modal
         opened={choice !== null}
@@ -425,9 +472,16 @@ const PublicRecordCheck: React.FC<{ vote: FundingVote }> = ({ vote }) => {
   };
 
   return (
-    <Card withBorder p="md">
+    <Card
+      component="section"
+      aria-labelledby="recompute-vote-heading"
+      withBorder
+      p="md"
+    >
       <Stack gap="sm">
-        <Title order={4}>Recompute the result</Title>
+        <Title order={4} id="recompute-vote-heading">
+          Recompute the result
+        </Title>
         <Text size="sm" c="dimmed">
           Recalculate the outcome in this browser using the downloaded files.
         </Text>
@@ -508,6 +562,7 @@ export const ResultSection: React.FC<{
   const [report, setReport] = useState<AuditReport | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
+  const [checkMode, setCheckMode] = useState<"proof" | "fingerprint">("proof");
   const [fingerprint, setFingerprint] = useState("");
 
   if (vote.stage !== "tallied" || !vote.outcome) {
@@ -522,12 +577,16 @@ export const ResultSection: React.FC<{
     );
   }
 
-  const check = async (fp: string, acknowledgement?: string) => {
+  const check = async (
+    mode: "proof" | "fingerprint",
+    audit: () => Promise<AuditReport>,
+  ) => {
+    setCheckMode(mode);
     setChecking(true);
     setError(null);
     setReport(null);
     try {
-      setReport(await api.audit(vote.voteId, fp, acknowledgement));
+      setReport(await audit());
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -539,25 +598,31 @@ export const ResultSection: React.FC<{
     if (!file) {
       return;
     }
-    const parsed = parseProof(await file.text());
-    if ("error" in parsed) {
-      setReport(null);
-      setError(parsed.error);
-      return;
-    }
-    if (parsed.proof.voteId !== vote.voteId) {
-      setReport(null);
-      setError(
-        `That proof is for a different vote ("${parsed.proof.title}"). Open that vote to check it.`,
+    await check("proof", async () => {
+      const parsed = parseProof(await file.text());
+      if ("error" in parsed) {
+        throw new Error(parsed.error);
+      }
+      if (parsed.proof.voteId !== vote.voteId) {
+        throw new Error(
+          `That proof is for a different vote ("${parsed.proof.title}"). Open that vote to check it.`,
+        );
+      }
+      return api.audit(
+        vote.voteId,
+        parsed.proof.fingerprint,
+        JSON.stringify(parsed.proof.acknowledgement),
       );
-      return;
-    }
-    await check(
-      parsed.proof.fingerprint,
-      JSON.stringify(parsed.proof.acknowledgement),
-    );
+    });
   };
 
+  const feedback = error ? (
+    <Alert color="red" icon={<IconAlertCircle />}>
+      {error}
+    </Alert>
+  ) : report ? (
+    <AuditResult report={report} />
+  ) : null;
   const passed = vote.outcome === "pass";
 
   return (
@@ -580,9 +645,16 @@ export const ResultSection: React.FC<{
       </Group>
 
       <SimpleGrid cols={{ base: 1, sm: 2 }}>
-        <Card withBorder p="md">
+        <Card
+          component="section"
+          aria-labelledby="verify-vote-heading"
+          withBorder
+          p="md"
+        >
           <Stack gap="sm">
-            <Title order={4}>Verify your vote</Title>
+            <Title order={4} id="verify-vote-heading">
+              Verify your vote
+            </Title>
             <Text size="sm" c="dimmed">
               Use your proof of vote to check that your ballot was counted.
             </Text>
@@ -602,17 +674,11 @@ export const ResultSection: React.FC<{
                 )}
               </FileButton>
             </Group>
+            {checkMode === "proof" && feedback}
           </Stack>
         </Card>
-        <PublicRecordCheck key={vote.voteId} vote={vote} />
+        <PublicRecordCheck vote={vote} />
       </SimpleGrid>
-      {error && (
-        <Alert color="red" icon={<IconAlertCircle />}>
-          {error}
-        </Alert>
-      )}
-      {report && <AuditResult report={report} />}
-
       <Accordion variant="contained" mt="md">
         <Accordion.Item value="advanced">
           <Accordion.Control>
@@ -633,24 +699,16 @@ export const ResultSection: React.FC<{
                   leftSection={<IconShieldCheck size={16} />}
                   disabled={!fingerprint.trim()}
                   loading={checking}
-                  onClick={() => check(fingerprint)}
+                  onClick={() =>
+                    check("fingerprint", () =>
+                      api.audit(vote.voteId, fingerprint),
+                    )
+                  }
                 >
                   Verify result
                 </Button>
-                <Button
-                  variant="default"
-                  leftSection={<IconDownload size={16} />}
-                  onClick={async () => {
-                    try {
-                      await api.downloadPublicRecord(vote.voteId);
-                    } catch (e) {
-                      setError(errorMessage(e));
-                    }
-                  }}
-                >
-                  Download public record
-                </Button>
               </Group>
+              {checkMode === "fingerprint" && feedback}
             </Stack>
           </Accordion.Panel>
         </Accordion.Item>
@@ -763,7 +821,7 @@ export const FundingVoteDetailPage: React.FC = () => {
               <Title order={3} mb="md">
                 Result
               </Title>
-              <ResultSection vote={vote} api={api} />
+              <ResultSection key={vote.voteId} vote={vote} api={api} />
             </Card>
 
             <Accordion variant="contained">

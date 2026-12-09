@@ -18,6 +18,7 @@ const core = vi.hoisted(() => ({
   put: vi.fn(),
 }));
 const ballots = vi.hoisted(() => ({
+  downloadFundingVote: vi.fn(),
   hasPendingBallot: vi.fn(),
   localBallots: vi.fn(),
   prepareCredential: vi.fn(),
@@ -32,10 +33,7 @@ const guard = vi.hoisted(() => ({
 }));
 
 vi.mock("@ui/util/api", () => ({ useApi: () => core }));
-vi.mock("./ballotClient", () => ({
-  ...ballots,
-  downloadFundingVote: vi.fn(),
-}));
+vi.mock("./ballotClient", () => ballots);
 vi.mock("@ui/components/AuthGuard", () => ({
   AuthGuard: ({
     children,
@@ -210,7 +208,53 @@ describe("Funding vote detail", () => {
     expect(ballots.submitBallot).toHaveBeenCalledWith(vote, "S02", "yes");
     expect(core.post).not.toHaveBeenCalled();
     expect(makeProof(vote, ballot)).not.toHaveProperty("orgId");
+    expect(
+      screen.getByRole("button", { name: "Download proof of vote" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Download public record" }),
+    ).toBeNull();
   });
+
+  it.each([
+    { viewer: "voter", eligible: true, hasReceipt: true },
+    { viewer: "eligible nonvoter", eligible: true, hasReceipt: false },
+    { viewer: "observer", eligible: false, hasReceipt: false },
+  ])(
+    "offers a public record after tallying to a $viewer",
+    async ({ eligible, hasReceipt }) => {
+      const user = userEvent.setup();
+      const published = {
+        ...vote,
+        stage: "tallied",
+        outcome: "pass",
+        eligibleOrgs: eligible ? vote.eligibleOrgs : [],
+      };
+      core.get.mockResolvedValue({ data: published });
+      ballots.localBallots.mockReturnValue(hasReceipt ? [ballot] : []);
+      renderAt(detailPath);
+
+      const downloads = within(
+        await screen.findByRole("group", { name: "Vote downloads" }),
+      );
+      const proof = downloads.queryByRole("button", {
+        name: "Download proof of vote",
+      });
+      if (hasReceipt) {
+        expect(proof).toBeVisible();
+      } else {
+        expect(proof).toBeNull();
+      }
+      const record = downloads.getByRole("button", {
+        name: "Download public record",
+      });
+      expect(record).toHaveAttribute("data-variant", "default");
+      await user.click(record);
+      expect(ballots.downloadFundingVote).toHaveBeenCalledExactlyOnceWith(
+        published,
+      );
+    },
+  );
 
   it("checks an uploaded proof with the real verification interface", async () => {
     const user = userEvent.setup();
@@ -224,9 +268,11 @@ describe("Funding vote detail", () => {
     });
     renderAt(detailPath);
 
-    await screen.findByRole("button", { name: "Upload proof of vote" });
+    const verification = await screen.findByRole("region", {
+      name: "Verify your vote",
+    });
     const input =
-      document.querySelector<HTMLInputElement>('input[type="file"]')!;
+      verification.querySelector<HTMLInputElement>('input[type="file"]')!;
     const proof = new File(
       [JSON.stringify(makeProof(vote, ballot))],
       "proof.json",
@@ -236,7 +282,7 @@ describe("Funding vote detail", () => {
     );
     await user.upload(input, proof);
     expect(
-      await screen.findByText("Your vote was counted"),
+      await within(verification).findByText("Your vote was counted"),
     ).toBeInTheDocument();
     expect(ballots.verifyFundingVote).toHaveBeenCalledWith(
       published,
@@ -258,10 +304,11 @@ describe("Funding vote detail", () => {
     });
     renderAt(detailPath);
 
-    expect(
-      await screen.findByRole("heading", { name: "Verify your vote" }),
-    ).toBeVisible();
-    const recompute = screen.getByRole("button", { name: "Recompute result" });
+    const recomputation = await screen.findByRole("region", {
+      name: "Recompute the result",
+    });
+    const card = within(recomputation);
+    const recompute = card.getByRole("button", { name: "Recompute result" });
     expect(recompute).toBeDisabled();
     const files = [
       "election.json",
@@ -269,20 +316,21 @@ describe("Funding vote detail", () => {
       "capsule.bin",
       "result.json",
     ].map((name) => new File(["data"], name));
-    const input = document.querySelector<HTMLInputElement>(
+    const input = recomputation.querySelector<HTMLInputElement>(
       'input[type="file"][multiple]',
     )!;
     await user.upload(input, files);
     expect(recompute).toBeDisabled();
     await user.type(
-      screen.getByRole("textbox", { name: "Saved vote fingerprint" }),
+      card.getByRole("textbox", { name: "Saved vote fingerprint" }),
       ` ${vote.fingerprint.toUpperCase()} `,
     );
     await user.click(recompute);
 
-    expect(await screen.findByText("Recomputed result")).toBeVisible();
-    expect(screen.getByText("Published result")).toBeVisible();
-    expect(screen.getAllByText("Pass", { exact: true })).toHaveLength(2);
+    expect(await card.findByText("Recomputed result")).toBeVisible();
+    expect(card.getByText("Published result")).toBeVisible();
+    expect(card.getAllByText("Pass", { exact: true })).toHaveLength(2);
+    expect(card.getByText("The result is correct")).toBeVisible();
     expect(ballots.verifyFundingVoteFiles).toHaveBeenCalledExactlyOnceWith(
       published,
       vote.fingerprint,
@@ -303,21 +351,24 @@ describe("Funding vote detail", () => {
     });
     renderAt(detailPath);
 
-    const fallback = await screen.findByRole("button", {
-      name: "Didn't vote? Verify the result another way",
-    });
+    const name = "Didn't vote? Verify the result another way";
+    const fallback = await screen.findByRole("button", { name });
     expect(fallback).toHaveAttribute("aria-expanded", "false");
     expect(
       screen.queryByRole("textbox", { name: "Vote fingerprint" }),
     ).toBeNull();
     await user.click(fallback);
+    const panel = within(await screen.findByRole("region", { name }));
     await user.type(
-      await screen.findByRole("textbox", { name: "Vote fingerprint" }),
+      await panel.findByRole("textbox", { name: "Vote fingerprint" }),
       vote.fingerprint,
     );
-    await user.click(screen.getByRole("button", { name: "Verify result" }));
+    await user.click(panel.getByRole("button", { name: "Verify result" }));
 
-    expect(await screen.findByText("The result is correct")).toBeVisible();
+    expect(await panel.findByText("The result is correct")).toBeVisible();
+    expect(
+      panel.queryByRole("button", { name: "Download public record" }),
+    ).toBeNull();
     expect(ballots.verifyFundingVote).toHaveBeenCalledExactlyOnceWith(
       published,
       vote.fingerprint,
