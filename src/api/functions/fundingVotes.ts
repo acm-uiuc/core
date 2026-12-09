@@ -190,6 +190,7 @@ export async function presentFundingVote(
     createdAt: vote.createdAt,
     createdBy: vote.createdBy,
     deadline: vote.deadline,
+    closedAt: status?.closed_at,
     rule: vote.rule,
     organizations: vote.organizations,
     scheme: "acm-voting-v5" as const,

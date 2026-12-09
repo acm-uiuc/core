@@ -71,6 +71,7 @@ export const fundingVoteAuthorityStatus = z
     phase: z.enum(["open", "closing", "tallied", "expired"]),
     fingerprint: sha256Hex.nullable(),
     outcome: z.enum(["pass", "fail"]).nullable(),
+    closed_at: z.iso.datetime().optional(),
   })
   .refine(
     ({ phase, fingerprint, outcome }) =>

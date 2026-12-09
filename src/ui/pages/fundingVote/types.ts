@@ -45,6 +45,8 @@ export interface FundingVote {
   rule: PassRule;
   /** ISO timestamp when voting closes automatically, or null for manual close only. */
   deadline: string | null;
+  /** Time voting ended, when recorded by the voting authority. */
+  closedAt?: string;
   createdAt: string;
   createdBy: string;
   organizations: FundingVoteOrganizationId[];

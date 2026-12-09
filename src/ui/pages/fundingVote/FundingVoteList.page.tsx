@@ -14,7 +14,12 @@ import { AuthGuard } from "@ui/components/AuthGuard";
 import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
 import { useFundingVoteApi } from "./useFundingVoteApi";
 import { FundingVote } from "./types";
-import { errorMessage, formatDateTime, StatusBadge } from "./shared";
+import {
+  compareFundingVotesByTime,
+  errorMessage,
+  formatVoteClosingTime,
+  StatusBadge,
+} from "./shared";
 
 type VoteState = "voted" | "needs-vote" | "pending" | "missed" | "not-eligible";
 
@@ -22,14 +27,6 @@ interface Row {
   vote: FundingVote;
   voteState: VoteState;
 }
-
-const stateOrder: Record<VoteState, number> = {
-  "needs-vote": 0,
-  voted: 1,
-  pending: 2,
-  "not-eligible": 3,
-  missed: 4,
-};
 
 export const FundingVoteListPage: React.FC = () => {
   const navigate = useNavigate();
@@ -64,13 +61,7 @@ export const FundingVoteListPage: React.FC = () => {
           }
           return { vote, voteState };
         });
-        // Things you still need to vote on come first, then open votes.
-        result.sort(
-          (a, b) =>
-            stateOrder[a.voteState] - stateOrder[b.voteState] ||
-            Number(b.vote.stage === "open") - Number(a.vote.stage === "open") ||
-            b.vote.createdAt.localeCompare(a.vote.createdAt),
-        );
+        result.sort((a, b) => compareFundingVotesByTime(a.vote, b.vote));
         if (!cancelled) {
           setRows(result);
         }
@@ -104,14 +95,7 @@ export const FundingVoteListPage: React.FC = () => {
     {
       key: "closes",
       label: "Voting Closes",
-      render: ({ vote }) => {
-        if (vote.stage === "closed" || vote.stage === "tallied") {
-          return "Closed";
-        }
-        return vote.deadline
-          ? formatDateTime(vote.deadline)
-          : "When ended by an admin";
-      },
+      render: ({ vote }) => formatVoteClosingTime(vote),
     },
     {
       key: "yourVote",

@@ -1,5 +1,6 @@
 """The receipt and final board are returned only after winning the durable CAS."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 import re
 import tempfile
@@ -45,7 +46,10 @@ class Authority:
 
     @staticmethod
     def status(record):
-        return {name: record[name] for name in ("phase", "fingerprint", "outcome")}
+        status = {name: record[name] for name in ("phase", "fingerprint", "outcome")}
+        if "closed_at" in record:
+            status["closed_at"] = record["closed_at"]
+        return status
 
     def save(self, election, root, paths):
         return {path: self.store.put(election, path, (root / path).read_bytes()) for path in paths}
@@ -156,7 +160,18 @@ class Authority:
             if record["phase"] in ("expired", "tallied"):
                 return self.status(record)
             if record["phase"] == "open":
-                if not self.store.commit(election, record["revision"], {**record, "phase": "closing"}):
+                closed_at = time.time()
+                if record["deadline"] is not None:
+                    closed_at = min(closed_at, record["deadline"])
+                closed_at_iso = datetime.fromtimestamp(closed_at, timezone.utc).isoformat(
+                    timespec="milliseconds"
+                ).replace("+00:00", "Z")
+                closing = {
+                    **record,
+                    "phase": "closing",
+                    "closed_at": closed_at_iso,
+                }
+                if not self.store.commit(election, record["revision"], closing):
                     continue
                 record = self.require(election)
                 if record["phase"] == "tallied":

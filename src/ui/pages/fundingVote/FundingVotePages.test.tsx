@@ -10,7 +10,7 @@ import { FundingVoteListPage } from "./FundingVoteList.page";
 import { FundingVoteDetailPage, makeProof } from "./FundingVoteDetail.page";
 import { FundingVoteManagePage } from "./FundingVoteManage.page";
 import type { FundingVote, MyBallot } from "./types";
-import { orgName } from "./shared";
+import { formatDateTime, orgName } from "./shared";
 
 const core = vi.hoisted(() => ({
   get: vi.fn(),
@@ -134,6 +134,86 @@ describe("Funding vote list", () => {
     expect(screen.getByText(vote.description!)).toBeInTheDocument();
     expect(core.get).toHaveBeenCalledWith(apiPath);
   });
+
+  it.each(["/fundingVote", "/fundingVote/manage"])(
+    "shows the actual close time and orders votes by time at %s",
+    async (path) => {
+      guard.manage = true;
+      const earlyClose = "2026-12-10T22:10:00.250Z";
+      const expired = "2026-12-10T22:05:00.000Z";
+      const scheduledClose = "2026-12-10T22:00:00.000Z";
+      const plannedDeadline = "2026-12-10T23:00:00.000Z";
+      const entries: Partial<FundingVote>[] = [
+        {
+          title: "Legacy",
+          stage: "tallied",
+          outcome: "pass",
+          deadline: plannedDeadline,
+        },
+        {
+          title: "Scheduled close",
+          stage: "tallied",
+          outcome: "pass",
+          closedAt: scheduledClose,
+          deadline: scheduledClose,
+        },
+        { title: "Later deadline", deadline: plannedDeadline },
+        { title: "No deadline" },
+        {
+          title: "Upcoming registration",
+          stage: "registration",
+          deadline: scheduledClose,
+        },
+        { title: "Expired registration", stage: "expired", deadline: expired },
+        {
+          title: "Early close",
+          stage: "closed",
+          closedAt: earlyClose,
+          deadline: plannedDeadline,
+          eligibleOrgs: [],
+        },
+        { title: "Soonest deadline", deadline: expired },
+      ];
+      core.get.mockResolvedValue({
+        data: entries.map((entry, i) => ({
+          ...vote,
+          ...entry,
+          voteId: `vote-${i}`,
+        })),
+      });
+      renderAt(path);
+
+      const table = within(await screen.findByRole("table"));
+      const titleCells = table
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => within(row).getAllByRole("cell")[0].textContent);
+      expect(titleCells).toEqual(
+        [
+          "Soonest deadline",
+          "Later deadline",
+          "No deadline",
+          "Upcoming registration",
+          "Early close",
+          "Expired registration",
+          "Scheduled close",
+          "Legacy",
+        ].map((title) => expect.stringContaining(title)),
+      );
+      expect(
+        table.getByText(`${formatDateTime(earlyClose)} (Closed)`),
+      ).toBeVisible();
+      expect(
+        table.getByText(`${formatDateTime(expired)} (Expired)`),
+      ).toBeVisible();
+      expect(
+        table.getByText(`${formatDateTime(scheduledClose)} (Closed)`),
+      ).toBeVisible();
+      const legacy = within(table.getByRole("row", { name: /^Legacy/ }));
+      expect(legacy.getByText("Closed")).toBeVisible();
+      expect(legacy.queryByText(formatDateTime(plannedDeadline))).toBeNull();
+    },
+  );
 
   it("keeps the page visible when the Core voting endpoint is unavailable", async () => {
     core.get.mockRejectedValue(

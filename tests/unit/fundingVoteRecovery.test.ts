@@ -276,6 +276,7 @@ test("preserves the published binding for a legacy vote", async () => {
     proposalBinding:
       "31f13143af92509bc61eda93aba75cf171b92bf1c91a45e8af3954c62500111c",
   });
+  expect(vote).not.toHaveProperty("closedAt");
   for (const field of [
     "requestId",
     "requestVersion",
@@ -284,6 +285,29 @@ test("preserves the published binding for a legacy vote", async () => {
   ]) {
     expect(vote).not.toHaveProperty(field);
   }
+});
+
+test("returns the recorded close time while results are being tallied", async () => {
+  const closedAt = "2024-12-02T19:12:00.250Z";
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      phase: "closing",
+      fingerprint: "12".repeat(32),
+      outcome: null,
+      closed_at: closedAt,
+    }),
+  );
+  const response = await app.inject({
+    method: "GET",
+    url: `${createUrl}/${voteId}`,
+    headers: { authorization: `Bearer ${createJwt()}` },
+  });
+  expect(response.statusCode).toBe(200);
+  expect(response.json()).toMatchObject({
+    stage: "closed",
+    deadline: "2024-12-02T20:00:00.000Z",
+    closedAt,
+  });
 });
 
 test("rejects an invalid stored vote ID before contacting the voting service", async () => {

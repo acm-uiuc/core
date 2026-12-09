@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -136,3 +137,37 @@ class AuthorityTests(unittest.TestCase):
             self.assertTrue(store.commit(vote_id, 0, {"phase": "closing"}))
             self.assertFalse(store.commit(vote_id, 0, {"phase": "open"}))
             self.assertEqual(store.read(vote_id)["phase"], "closing")
+
+    def test_close_records_when_voting_stops_and_keeps_that_time_on_retry(self):
+        cases = [
+            (None, 1000.25, "1970-01-01T00:16:40.250Z"),
+            (1005, 1000.25, "1970-01-01T00:16:40.250Z"),
+            (1005, 1010, "1970-01-01T00:16:45.000Z"),
+        ]
+        for deadline, now, expected in cases:
+            with self.subTest(deadline=deadline, now=now), TemporaryDirectory() as temp:
+                store = LocalStore(temp)
+                authority = Authority(store)
+                election = str(uuid4())
+                store.commit(election, None, {
+                    "phase": "open", "deadline": deadline, "fingerprint": "a" * 64,
+                    "files": {}, "outcome": None,
+                })
+                with (
+                    patch.object(authority, "materialize", return_value=nullcontext(Path(temp))),
+                    patch.object(authority, "save", return_value={}),
+                    patch.object(protocol, "close", side_effect=OSError) as close,
+                    patch.object(protocol, "tally", return_value=True),
+                ):
+                    with patch("authority.time.time", return_value=now), self.assertRaises(OSError):
+                        authority.close(election)
+                    status = authority.status(authority.require(election))
+                    self.assertEqual(status["phase"], "closing")
+                    self.assertEqual(status["closed_at"], expected)
+
+                    close.side_effect = None
+                    with patch("authority.time.time", return_value=2000):
+                        result = authority.close(election)
+                        self.assertEqual(result["phase"], "tallied")
+                        self.assertEqual(result["closed_at"], expected)
+                        self.assertEqual(authority.close(election), result)

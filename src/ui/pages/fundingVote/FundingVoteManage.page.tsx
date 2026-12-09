@@ -30,7 +30,13 @@ import { Column, ResponsiveTable } from "@ui/components/ResponsiveTable";
 import { fundingVoteManagerRoles } from "./config";
 import { useFundingVoteApi } from "./useFundingVoteApi";
 import { FundingVote } from "./types";
-import { errorMessage, formatDateTime, orgName, StatusBadge } from "./shared";
+import {
+  compareFundingVotesByTime,
+  errorMessage,
+  formatVoteClosingTime,
+  orgName,
+  StatusBadge,
+} from "./shared";
 
 export const FundingVoteManagePage: React.FC = () => {
   const navigate = useNavigate();
@@ -225,12 +231,7 @@ export const FundingVoteManagePage: React.FC = () => {
     {
       key: "closes",
       label: "Closes",
-      render: (vote) =>
-        vote.stage !== "open"
-          ? "Closed"
-          : vote.deadline
-            ? formatDateTime(vote.deadline)
-            : "Manually",
+      render: formatVoteClosingTime,
     },
     {
       key: "actions",
@@ -319,11 +320,7 @@ export const FundingVoteManagePage: React.FC = () => {
           <Text c="dimmed">No funding votes yet.</Text>
         ) : (
           <ResponsiveTable
-            data={[...votes].sort(
-              (a, b) =>
-                Number(b.stage === "open") - Number(a.stage === "open") ||
-                b.createdAt.localeCompare(a.createdAt),
-            )}
+            data={[...votes].sort(compareFundingVotesByTime)}
             columns={columns}
             keyExtractor={(vote) => vote.voteId}
             testIdPrefix="manage-funding-vote-row"

@@ -15,7 +15,7 @@ import {
   fundingVoteTesterPrefix,
   type FundingVoteOrganizationId,
 } from "@common/types/fundingVote";
-import { FundingVote, PassRule, ProofOfVote } from "./types";
+import { FundingVote, PassRule, ProofOfVote, VoteStage } from "./types";
 
 export const orgName = (orgId: FundingVoteOrganizationId) =>
   orgId.startsWith(fundingVoteTesterPrefix)
@@ -27,6 +27,45 @@ export const formatDateTime = (iso: string) =>
     dateStyle: "medium",
     timeStyle: "short",
   });
+
+const stageOrder: Record<VoteStage, number> = {
+  open: 0,
+  registration: 1,
+  preparing: 1,
+  closed: 2,
+  tallied: 2,
+  expired: 2,
+};
+
+const endTime = (vote: FundingVote) =>
+  vote.stage === "expired" ? vote.deadline : vote.closedAt;
+
+export const compareFundingVotesByTime = (a: FundingVote, b: FundingVote) => {
+  const stageDifference = stageOrder[a.stage] - stageOrder[b.stage];
+  if (stageDifference) {
+    return stageDifference;
+  }
+
+  const aTime = endTime(a);
+  const bTime = endTime(b);
+  const timeDifference =
+    stageOrder[a.stage] === stageOrder.closed
+      ? (bTime ? Date.parse(bTime) : 0) - (aTime ? Date.parse(aTime) : 0)
+      : (a.deadline ? Date.parse(a.deadline) : Number.MAX_SAFE_INTEGER) -
+        (b.deadline ? Date.parse(b.deadline) : Number.MAX_SAFE_INTEGER);
+  return timeDifference || b.createdAt.localeCompare(a.createdAt);
+};
+
+export const formatVoteClosingTime = (vote: FundingVote) => {
+  if (stageOrder[vote.stage] === stageOrder.closed) {
+    const label = vote.stage === "expired" ? "Expired" : "Closed";
+    const time = endTime(vote);
+    return time ? `${formatDateTime(time)} (${label})` : label;
+  }
+  return vote.deadline
+    ? formatDateTime(vote.deadline)
+    : "When ended by an admin";
+};
 
 /** One badge per vote: Open, Closed (counting), Passed, or Failed. */
 export const StatusBadge: React.FC<{ vote: FundingVote }> = ({ vote }) => {
