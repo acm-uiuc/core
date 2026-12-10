@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   Accordion,
   Alert,
@@ -42,7 +42,9 @@ export const FundingVoteManagePage: React.FC = () => {
   const navigate = useNavigate();
   const api = useFundingVoteApi();
   const [votes, setVotes] = useState<FundingVote[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const latestLoad = useRef(0);
   const [pending, setPending] = useState<FundingVote | null>(null);
   const [working, setWorking] = useState(false);
   const [resetVote, setResetVote] = useState<FundingVote | null>(null);
@@ -69,19 +71,29 @@ export const FundingVoteManagePage: React.FC = () => {
   const [inclusive, setInclusive] = useState(false);
   const [zeroPass, setZeroPass] = useState(false);
 
-  const load = async () => {
+  const load = useCallback(async () => {
+    const id = ++latestLoad.current;
     try {
-      setVotes(await api.listVotes());
-    } catch (e) {
-      setError(errorMessage(e));
+      const nextVotes = await api.listVotes();
+      if (id === latestLoad.current) {
+        setVotes(nextVotes);
+        setLoadError(null);
+      }
+    } catch (error) {
+      if (id === latestLoad.current) {
+        setLoadError(errorMessage(error));
+      }
     }
-  };
+  }, [api]);
 
   useEffect(() => {
     void load();
     const timer = setInterval(load, 10_000);
-    return () => clearInterval(timer);
-  }, [api]);
+    return () => {
+      clearInterval(timer);
+      latestLoad.current++;
+    };
+  }, [load]);
 
   useEffect(() => {
     if (!creating || restartingVote) {
@@ -157,12 +169,12 @@ export const FundingVoteManagePage: React.FC = () => {
 
   const open = async (id: string) => {
     setWorking(true);
-    setError(null);
+    setActionError(null);
     try {
       await api.openVote(id);
       await load();
     } catch (error) {
-      setError(errorMessage(error));
+      setActionError(errorMessage(error));
     } finally {
       setWorking(false);
     }
@@ -173,12 +185,12 @@ export const FundingVoteManagePage: React.FC = () => {
       return;
     }
     setWorking(true);
-    setError(null);
+    setActionError(null);
     try {
       await api.closeVote(pending.voteId);
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      setActionError(errorMessage(e));
     } finally {
       setPending(null);
       setWorking(false);
@@ -190,19 +202,20 @@ export const FundingVoteManagePage: React.FC = () => {
       return;
     }
     setWorking(true);
-    setError(null);
+    setActionError(null);
     try {
       await api.resetRegistration(resetVote.voteId, resetOrg);
       setResetVote(null);
       setResetOrg(null);
       await load();
     } catch (error) {
-      setError(errorMessage(error));
+      setActionError(errorMessage(error));
     } finally {
       setWorking(false);
     }
   };
 
+  const error = actionError ?? loadError;
   const restartedIds = new Set(votes?.map((vote) => vote.restartedFrom));
   const organizationChoices = (organizationOptions ?? [])
     .map(({ orgId }) => ({ value: orgId, label: orgName(orgId) }))

@@ -17,6 +17,8 @@ import {
   type FundingVoteRule,
 } from "common/types/fundingVote.js";
 
+export const fundingVoteStatusTimeoutMs = 4_000;
+
 export interface StoredFundingVote {
   voteId: string;
   // Existing votes use their original voteId on the authority.
@@ -158,7 +160,10 @@ export async function saveFundingVote(
   }
 }
 
-export async function authorityStatus(vote: StoredFundingVote) {
+export async function authorityStatus(
+  vote: StoredFundingVote,
+  signal?: AbortSignal,
+) {
   if (vote.phase !== "preparing") {
     return undefined;
   }
@@ -166,11 +171,14 @@ export async function authorityStatus(vote: StoredFundingVote) {
   if (!origin) {
     return undefined;
   }
+  const statusSignal =
+    signal ?? AbortSignal.timeout(fundingVoteStatusTimeoutMs);
+  statusSignal.throwIfAborted();
   const statusUrl = new URL(origin);
   statusUrl.pathname = `${statusUrl.pathname.replace(/\/$/, "")}/elections/${authorityIdFor(vote)}`;
   const response = await fetch(statusUrl, {
     redirect: "error",
-    signal: AbortSignal.timeout(4000),
+    signal: statusSignal,
   });
   if (response.status === 404) {
     return undefined;
@@ -184,8 +192,19 @@ export async function authorityStatus(vote: StoredFundingVote) {
 export async function presentFundingVote(
   vote: StoredFundingVote,
   eligibleOrgs: FundingVoteOrganizationId[],
+  listStatusSignal?: AbortSignal,
 ) {
-  const status = await authorityStatus(vote);
+  let statusUnavailable = false;
+  const status = await authorityStatus(vote, listStatusSignal).catch(
+    (error) => {
+      // Lists can show a partial result. Individual vote operations need live status.
+      if (!listStatusSignal) {
+        throw error;
+      }
+      statusUnavailable = true;
+      return undefined;
+    },
+  );
   const { commitments, phase } = vote;
   const stage =
     phase === "registration" && deadlinePassed(vote.deadline)
@@ -206,7 +225,11 @@ export async function presentFundingVote(
     scheme: "acm-voting-v5" as const,
     authorityUrl: getVoteAuthority(),
     proposalBinding: voteBinding(vote),
-    stage: status?.phase === "closing" ? "closed" : (status?.phase ?? stage),
+    stage: statusUnavailable
+      ? "unavailable"
+      : status?.phase === "closing"
+        ? "closed"
+        : (status?.phase ?? stage),
     outcome: status?.outcome ?? undefined,
     fingerprint: status?.fingerprint ?? "",
     eligibleOrgs,

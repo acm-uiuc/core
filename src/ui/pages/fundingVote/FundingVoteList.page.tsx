@@ -21,7 +21,13 @@ import {
   StatusBadge,
 } from "./shared";
 
-type VoteState = "voted" | "needs-vote" | "pending" | "missed" | "not-eligible";
+type VoteState =
+  | "voted"
+  | "needs-vote"
+  | "pending"
+  | "missed"
+  | "not-eligible"
+  | "unavailable";
 
 interface Row {
   vote: FundingVote;
@@ -49,6 +55,8 @@ export const FundingVoteListPage: React.FC = () => {
           if (eligible.length > 0) {
             if (mine.length === eligible.length) {
               voteState = "voted";
+            } else if (vote.stage === "unavailable") {
+              voteState = "unavailable";
             } else if (
               vote.stage === "registration" ||
               vote.stage === "preparing" ||
@@ -127,6 +135,12 @@ export const FundingVoteListPage: React.FC = () => {
             return (
               <Text size="sm" c="dimmed">
                 Didn't vote
+              </Text>
+            );
+          case "unavailable":
+            return (
+              <Text size="sm" c="dimmed">
+                —
               </Text>
             );
           default:

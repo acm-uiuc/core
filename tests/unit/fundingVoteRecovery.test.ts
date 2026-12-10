@@ -4,6 +4,7 @@ import {
   GetItemCommand,
   PutItemCommand,
   QueryCommand,
+  ScanCommand,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
@@ -114,6 +115,135 @@ const create = (payload: object, jwt = createJwt()) =>
 
 const addVotingLead = (orgId = "S01", username = "voter@illinois.edu") =>
   votingLeads.set(`LEAD#${orgId}`, username);
+
+test("keeps paginated vote history available when one status query fails", async () => {
+  const first = records.get(voteId)!;
+  const rows = Array.from({ length: 128 }, (_, index) => ({
+    ...first,
+    voteId: `8b9e20e0-ccce-5f74-8a32-${String(index).padStart(12, "0")}`,
+  }));
+  const lastKey = { voteId: { S: rows[63].voteId } };
+  database
+    .on(ScanCommand, { TableName: tableName })
+    .callsFake(({ ExclusiveStartKey }) =>
+      ExclusiveStartKey
+        ? { Items: rows.slice(64).map((row) => marshall(row)) }
+        : {
+            Items: rows.slice(0, 64).map((row) => marshall(row)),
+            LastEvaluatedKey: lastKey,
+          },
+    );
+  const failedId = rows[87].voteId;
+  const slowLookup = Promise.withResolvers<void>();
+  let pending = 0;
+  let peak = 0;
+  const fetchStatus = vi.fn(async (url: URL, { signal }: RequestInit) => {
+    pending++;
+    peak = Math.max(peak, pending);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (url.pathname.endsWith(rows[0].voteId)) {
+      signal?.addEventListener(
+        "abort",
+        () => slowLookup.reject(signal.reason),
+        { once: true },
+      );
+      await slowLookup.promise;
+    }
+    if (url.pathname.endsWith(rows[127].voteId)) {
+      slowLookup.resolve();
+    }
+    pending--;
+    return url.pathname.endsWith(failedId)
+      ? new Response("Internal status error", { status: 503 })
+      : Response.json({
+          phase: "tallied",
+          fingerprint: "ab".repeat(32),
+          outcome: "pass",
+        });
+  });
+  vi.stubGlobal("fetch", fetchStatus);
+  const response = await app.inject({
+    method: "GET",
+    url: createUrl,
+    headers: { authorization: `Bearer ${createJwt()}` },
+  });
+  expect(response.statusCode).toBe(200);
+  const votes = response.json();
+  expect(votes.map(({ voteId }: { voteId: string }) => voteId)).toEqual(
+    rows.map((row) => row.voteId),
+  );
+  expect(
+    votes.filter(({ stage }: { stage: string }) => stage === "unavailable"),
+  ).toEqual([expect.objectContaining({ voteId: failedId, fingerprint: "" })]);
+  expect(votes[0]).toMatchObject({ stage: "tallied", outcome: "pass" });
+  expect(votes[87]).not.toHaveProperty("outcome");
+  expect(response.body).not.toContain("Internal status error");
+  expect(fetchStatus).toHaveBeenCalledTimes(rows.length);
+  expect(peak).toBe(8);
+
+  const hidden = await app.inject({
+    method: "GET",
+    url: createUrl,
+    headers: {
+      authorization: `Bearer ${createJwt(undefined, ["1"], "voter@illinois.edu")}`,
+    },
+  });
+  expect(hidden.statusCode).toBe(200);
+  expect(hidden.json()).toEqual([]);
+  expect(fetchStatus).toHaveBeenCalledTimes(rows.length);
+});
+
+test("stops starting status lookups after the list timeout", async () => {
+  const first = records.get(voteId)!;
+  const rows = Array.from({ length: 14 }, (_, index) => ({
+    ...first,
+    voteId: `8b9e20e0-ccce-5f74-8a32-${String(index).padStart(12, "0")}`,
+  }));
+  database.on(ScanCommand, { TableName: tableName }).resolves({
+    Items: [...rows, { ...first, phase: "registration", deadline: null }].map(
+      (row) => marshall(row),
+    ),
+  });
+  const timeout = new AbortController();
+  const timeoutSpy = vi
+    .spyOn(AbortSignal, "timeout")
+    .mockReturnValueOnce(timeout.signal);
+  const fetchStatus = vi.fn(
+    (_url: URL, init: RequestInit) =>
+      new Promise<Response>((_, reject) => {
+        const { signal } = init;
+        signal?.addEventListener("abort", () => reject(signal.reason), {
+          once: true,
+        });
+      }),
+  );
+  vi.stubGlobal("fetch", fetchStatus);
+  try {
+    const pending = app
+      .inject({
+        method: "GET",
+        url: createUrl,
+        headers: { authorization: `Bearer ${createJwt()}` },
+      })
+      .then((response) => response);
+    await vi.waitFor(() => expect(fetchStatus).toHaveBeenCalledTimes(8));
+    timeout.abort();
+    const response = await pending;
+    expect(response.statusCode).toBe(200);
+    const votes = response.json();
+    expect(votes).toHaveLength(rows.length + 1);
+    expect(votes.slice(0, rows.length)).toEqual(
+      rows.map(({ voteId }) =>
+        expect.objectContaining({ voteId, stage: "unavailable" }),
+      ),
+    );
+    expect(votes.at(-1)).toMatchObject({ voteId, stage: "registration" });
+    expect(fetchStatus).toHaveBeenCalledTimes(8);
+  } finally {
+    timeout.abort();
+    timeoutSpy.mockRestore();
+  }
+});
 
 test("shows the test seat to managers and identifies its representative", async () => {
   addVotingLead();

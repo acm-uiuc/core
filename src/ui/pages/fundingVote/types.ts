@@ -12,7 +12,8 @@ export type VoteStage =
   | "open"
   | "closed"
   | "tallied"
-  | "expired";
+  | "expired"
+  | "unavailable";
 
 export type VoteOutcome = "pass" | "fail";
 

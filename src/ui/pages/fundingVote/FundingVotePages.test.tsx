@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MantineProvider } from "@mantine/core";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -139,6 +139,39 @@ describe("Funding vote list", () => {
     expect(screen.getByText(vote.description!)).toBeInTheDocument();
     expect(core.get).toHaveBeenCalledWith(apiPath);
   });
+
+  it.each([
+    { path: "/fundingVote", action: "Vote" },
+    { path: "/fundingVote/manage", action: "End Voting" },
+  ])(
+    "keeps healthy votes usable when another status fails at $path",
+    async ({ path, action }) => {
+      guard.manage = true;
+      const unavailable = {
+        ...vote,
+        voteId: "unavailable-vote",
+        title: "Workshop materials",
+        stage: "unavailable",
+        fingerprint: "",
+      };
+      core.get.mockResolvedValue({ data: [unavailable, vote] });
+      renderAt(path);
+
+      const healthyRow = within(
+        (await screen.findByText(vote.title)).closest("tr")!,
+      );
+      expect(healthyRow.getByRole("button", { name: action })).toBeEnabled();
+      const failedRow = within(
+        (await screen.findByText(unavailable.title)).closest("tr")!,
+      );
+      expect(failedRow.getByText("Status unavailable")).toBeVisible();
+      expect(failedRow.getAllByRole("button")).toEqual([
+        failedRow.getByRole("button", { name: "View" }),
+      ]);
+      expect(failedRow.queryByText("Didn't vote")).toBeNull();
+      expect(failedRow.queryByText("When ended by an admin")).toBeNull();
+    },
+  );
 
   it.each(["/fundingVote", "/fundingVote/manage"])(
     "shows the actual close time and orders votes by time at %s",
@@ -521,6 +554,50 @@ describe("Funding vote detail", () => {
 });
 
 describe("Manage funding votes", () => {
+  it("clears a refresh error on recovery and keeps a failed action visible", async () => {
+    guard.manage = true;
+    const user = userEvent.setup();
+    core.get.mockRejectedValueOnce(new AxiosError("Rate limit exceeded."));
+    const interval = vi.spyOn(globalThis, "setInterval");
+    try {
+      renderAt("/fundingVote/manage");
+      expect(await screen.findByText("Rate limit exceeded.")).toBeVisible();
+      const refresh = interval.mock.calls.find(
+        ([, delay]) => delay === 10_000,
+      )?.[0];
+      if (typeof refresh !== "function") {
+        throw new Error("Missing management refresh");
+      }
+      await act(async () => refresh());
+      expect(await screen.findByText(vote.title)).toBeVisible();
+      expect(screen.queryByText("Rate limit exceeded.")).toBeNull();
+
+      const earlierRefresh = Promise.withResolvers<unknown>();
+      core.get.mockReturnValueOnce(earlierRefresh.promise);
+      await act(async () => {
+        void refresh();
+      });
+      await act(async () => refresh());
+      await act(async () =>
+        earlierRefresh.reject(new AxiosError("Rate limit exceeded.")),
+      );
+      expect(screen.queryByText("Rate limit exceeded.")).toBeNull();
+
+      core.post.mockRejectedValueOnce(new AxiosError("Could not end voting."));
+      await user.click(screen.getByRole("button", { name: "End Voting" }));
+      await user.click(
+        within(await screen.findByRole("dialog")).getByRole("button", {
+          name: "End Voting",
+        }),
+      );
+      expect(await screen.findByText("Could not end voting.")).toBeVisible();
+      await act(async () => refresh());
+      expect(screen.getByText("Could not end voting.")).toBeVisible();
+    } finally {
+      interval.mockRestore();
+    }
+  });
+
   it("requires the funding vote manager role", () => {
     renderAt("/fundingVote/manage");
     expect(guard.roles).toHaveBeenCalledWith([AppRoles.FUNDING_VOTE_MANAGER]);

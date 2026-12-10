@@ -35,6 +35,7 @@ const stageOrder: Record<VoteStage, number> = {
   closed: 2,
   tallied: 2,
   expired: 2,
+  unavailable: 3,
 };
 
 const endTime = (vote: FundingVote) =>
@@ -57,6 +58,9 @@ export const compareFundingVotesByTime = (a: FundingVote, b: FundingVote) => {
 };
 
 export const formatVoteClosingTime = (vote: FundingVote) => {
+  if (vote.stage === "unavailable") {
+    return "—";
+  }
   if (stageOrder[vote.stage] === stageOrder.closed) {
     const label = vote.stage === "expired" ? "Expired" : "Closed";
     const time = endTime(vote);
@@ -69,6 +73,13 @@ export const formatVoteClosingTime = (vote: FundingVote) => {
 
 /** One badge per vote: Open, Closed (counting), Passed, or Failed. */
 export const StatusBadge: React.FC<{ vote: FundingVote }> = ({ vote }) => {
+  if (vote.stage === "unavailable") {
+    return (
+      <Tooltip label="Try again shortly">
+        <Badge color="yellow">Status unavailable</Badge>
+      </Tooltip>
+    );
+  }
   if (vote.stage === "expired") {
     return <Badge color="gray">Expired</Badge>;
   }

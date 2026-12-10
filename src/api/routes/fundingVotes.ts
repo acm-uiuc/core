@@ -9,6 +9,7 @@ import { getAllVotingLeads } from "api/functions/organizations.js";
 import {
   authorityStatus,
   deadlinePassed,
+  fundingVoteStatusTimeoutMs,
   getVoteAuthority,
   listFundingVotes,
   notifyFundingVote,
@@ -33,6 +34,7 @@ import {
 } from "common/types/fundingVote.js";
 
 const manager = AppRoles.FUNDING_VOTE_MANAGER;
+const voteStatusConcurrency = 8;
 const schema = <T extends object>(roles: AppRoles[], fields: T) =>
   withRoles(roles, withTags(["Funding Votes"], fields), {
     disableApiKeyAuth: true,
@@ -126,13 +128,35 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
           request.userRoles.has(manager) ||
           eligibleFor(vote, eligible).length > 0,
       );
-      return reply.send(
-        await Promise.all(
-          visible.map((vote) =>
-            presentFundingVote(vote, eligibleFor(vote, eligible)),
-          ),
+      const summaries: Awaited<ReturnType<typeof presentFundingVote>>[] = [];
+      const signal = AbortSignal.timeout(fundingVoteStatusTimeoutMs);
+      let next = 0;
+      await Promise.all(
+        Array.from(
+          { length: Math.min(visible.length, voteStatusConcurrency) },
+          async () => {
+            while (next < visible.length) {
+              const index = next++;
+              const vote = visible[index];
+              summaries[index] = await presentFundingVote(
+                vote,
+                eligibleFor(vote, eligible),
+                signal,
+              );
+            }
+          },
         ),
       );
+      const unavailable = summaries.filter(
+        (vote) => vote.stage === "unavailable",
+      ).length;
+      if (unavailable > 0) {
+        request.log.warn(
+          { unavailable },
+          "Could not read all funding vote statuses.",
+        );
+      }
+      return reply.send(summaries);
     }),
   );
 
