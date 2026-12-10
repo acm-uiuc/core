@@ -43,7 +43,8 @@ migrate_voting_state() {
   local shared="$work_dir/shared.tfstate"
   local voting="$work_dir/voting.tfstate"
   local switched="$work_dir/shared-after.tfstate"
-  local moved_to="$voting"
+  local migrated="$work_dir/voting-after.tfstate"
+  local destination_has_resources=false
 
   terraform -chdir="$qa_dir" state pull > "$shared"
   if [[ -s "$shared" ]]; then
@@ -61,38 +62,42 @@ migrate_voting_state() {
 
   if [[ -s "$voting" ]]; then
     state_inventory all "$voting" > "$work_dir/destination-inventory"
-  else
-    rm "$voting"
-    printf '[]\n' > "$work_dir/destination-inventory"
-  fi
-
-  if ! jq -e 'length == 0' "$work_dir/destination-inventory" >/dev/null; then
-    if ! cmp -s "$work_dir/source-inventory" "$work_dir/destination-inventory"; then
-      echo "Voting state migration stopped because the two states contain different resources." >&2
-      return 1
+    if jq -e 'length == 0' "$work_dir/destination-inventory" >/dev/null; then
+      # Preserve lineage when the destination was already initialized.
+      cp "$voting" "$migrated"
+    else
+      destination_has_resources=true
     fi
-    # A previous run saved the destination before it could update Core.
-    moved_to="$work_dir/already-moved.tfstate"
   fi
   terraform -chdir="$work_dir" state mv \
-    -state="$switched" -state-out="$moved_to" \
+    -state="$switched" -state-out="$migrated" \
     module.funding_vote module.funding_vote
 
   if ! state_inventory source "$switched" | jq -e 'length == 0' >/dev/null; then
     echo "Voting state migration stopped because Core still contains voting resources." >&2
     return 1
   fi
-  if [[ "$moved_to" == "$voting" ]]; then
-    terraform -chdir="$voting_dir" state push -lock-timeout=5m "$voting"
+  # state mv may clear dependency metadata. Verify the resulting inventory.
+  state_inventory all "$migrated" > "$work_dir/migrated-inventory"
+  if [[ "$destination_has_resources" == true ]]; then
+    if ! cmp -s "$work_dir/migrated-inventory" "$work_dir/destination-inventory"; then
+      echo "Voting state migration stopped because the destination does not match the expected migration." >&2
+      return 1
+    fi
+  else
+    terraform -chdir="$voting_dir" state push -lock-timeout=5m "$migrated"
   fi
 
   # Confirm the destination saved the full module and Core has not changed.
   terraform -chdir="$voting_dir" state pull > "$work_dir/destination-current.tfstate"
   state_inventory all "$work_dir/destination-current.tfstate" > "$work_dir/destination-inventory"
   terraform -chdir="$qa_dir" state pull > "$work_dir/shared-current.tfstate"
-  if ! cmp -s "$work_dir/source-inventory" "$work_dir/destination-inventory" ||
-     ! cmp -s "$shared" "$work_dir/shared-current.tfstate"; then
-    echo "Voting state migration stopped because state changed during the transfer." >&2
+  if ! cmp -s "$work_dir/migrated-inventory" "$work_dir/destination-inventory"; then
+    echo "Voting state migration stopped because the saved destination does not match the expected migration." >&2
+    return 1
+  fi
+  if ! cmp -s "$shared" "$work_dir/shared-current.tfstate"; then
+    echo "Voting state migration stopped because shared state changed during the transfer." >&2
     return 1
   fi
 
