@@ -108,7 +108,7 @@ module "certificateIssuer" {
   SecondaryRegions = toset(["us-west-2"])
 }
 
-# Normal QA deployment transfers this module's state before applying Core.
+# The QA deployment script stops if voting resources reappear in shared state.
 removed {
   from = module.funding_vote
 

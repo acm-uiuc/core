@@ -4,6 +4,7 @@ import { isAxiosError } from "axios";
 import { useApi } from "@ui/util/api";
 import { FundingVote, FundingVoteApi } from "./types";
 import {
+  ballotAuthorityId,
   downloadFundingVote,
   hasPendingBallot,
   localBallots,
@@ -21,6 +22,16 @@ export const useFundingVoteApi = (): FundingVoteApi => {
   return useMemo(() => {
     const getVote = async (id: string) =>
       (await core.get<FundingVote>(`${base}/${id}`)).data;
+    const getCurrentBallotVote = async (vote: FundingVote) => {
+      const current = await getVote(vote.voteId);
+      if (
+        ballotAuthorityId(current) !== ballotAuthorityId(vote) ||
+        current.fingerprint !== vote.fingerprint
+      ) {
+        throw new Error("This vote has changed. Refresh the page to continue.");
+      }
+      return current;
+    };
     return {
       getVote,
       listVotes: async () => {
@@ -45,18 +56,23 @@ export const useFundingVoteApi = (): FundingVoteApi => {
           )
         ).data,
       getMyBallots: async (vote) =>
-        localBallots(vote.voteId, vote.organizations),
+        localBallots(ballotAuthorityId(vote), vote.organizations),
       hasPendingBallot,
       preloadBallot,
-      recoverBallot: async (id, org) => recoverBallot(await getVote(id), org),
-      castBallot: async (id, org, choice) =>
-        submitBallot(await getVote(id), org, choice),
-      register: async (id, orgId) => {
-        const commitment = await prepareCredential(id, orgId);
+      recoverBallot: async (vote, org) =>
+        recoverBallot(await getCurrentBallotVote(vote), org),
+      castBallot: async (vote, org, choice) =>
+        submitBallot(await getCurrentBallotVote(vote), org, choice),
+      register: async (vote, orgId) => {
+        const commitment = await prepareCredential(
+          ballotAuthorityId(vote),
+          orgId,
+        );
         return (
-          await core.put<FundingVote>(`${base}/${id}/registration`, {
+          await core.put<FundingVote>(`${base}/${vote.voteId}/registration`, {
             orgId,
             commitment,
+            authorityId: vote.authorityId,
           })
         ).data;
       },

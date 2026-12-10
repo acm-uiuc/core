@@ -248,6 +248,7 @@ async function status(id, phase) {
 
 try {
   const voteId = randomUUID();
+  const authorityId = randomUUID();
   const org = "tester:browser-test@illinois.edu";
   const legacyVoteId = randomUUID();
   const legacyOrg = "S01";
@@ -272,39 +273,52 @@ try {
   if (wasmPath) {
     failEngineLoad = true;
     await assert.rejects(
-      prepareCredential(voteId, org),
+      prepareCredential(authorityId, org),
       /engine could not be loaded/,
     );
   }
-  const commitment = await prepareCredential(voteId, org);
-  assert.equal(await prepareCredential(voteId, org), commitment);
+  const commitment = await prepareCredential(authorityId, org);
+  assert.equal(await prepareCredential(authorityId, org), commitment);
   const savedWallet = JSON.parse(
-    stored.get(`acm-funding-vote-v5:${voteId}:credential:${org}`),
+    stored.get(`acm-funding-vote-v5:${authorityId}:credential:${org}`),
   );
   assert.deepEqual(Object.keys(savedWallet).sort(), ["ciphertext", "iv"]);
   assert.equal([...browserKeys.values()][0].extractable, false);
   const binding = "f1".repeat(32);
-  lifecycle({
-    action: "prepare",
-    id: voteId,
-    request: {
-      title: "Browser interoperability test",
-      roster_size: 3,
-      commitments: [commitment],
-      deadline: null,
-      rule: {
-        numerator: 1,
-        denominator: 2,
-        inclusive: false,
-        zero_pass: false,
-      },
-      binding,
+  const request = {
+    title: "Browser interoperability test",
+    roster_size: 3,
+    commitments: [commitment],
+    deadline: null,
+    rule: {
+      numerator: 1,
+      denominator: 2,
+      inclusive: false,
+      zero_pass: false,
     },
-  });
+    binding,
+  };
+  lifecycle({ action: "prepare", id: authorityId, request });
 
-  const open = await status(voteId, "open");
+  const open = await status(authorityId, "open");
+  if (!liveAuthorityUrl) {
+    const oldCommitment = await prepareCredential(voteId, org);
+    assert.notEqual(oldCommitment, commitment);
+    lifecycle({
+      action: "prepare",
+      id: voteId,
+      request: { ...request, commitments: [oldCommitment] },
+    });
+    lifecycle({ action: "close", id: voteId });
+    await status(voteId, "tallied");
+    assert.equal(
+      (await status(authorityId, "open")).fingerprint,
+      open.fingerprint,
+    );
+  }
   const vote = {
     voteId,
+    authorityId,
     fingerprint: open.fingerprint,
     authorityUrl: liveAuthorityUrl ?? localAuthorityUrl,
     proposalBinding: binding,
@@ -328,8 +342,12 @@ try {
     expectedAcknowledgement = ballot.acknowledgement;
   } else {
     await assert.rejects(submitBallot(vote, org, "yes"), /response was lost/);
-    assert.equal(localBallots(voteId, [org]).length, 0);
+    assert.equal(localBallots(authorityId, [org]).length, 0);
     assert.equal(hasPendingBallot(vote, org), true);
+    assert.equal(
+      hasPendingBallot({ ...vote, authorityId: undefined }, org),
+      false,
+    );
     expectedAcknowledgement = lostAcknowledgement;
   }
   assert.equal(provingKeyRequests, previousRequests + 1);
@@ -339,7 +357,7 @@ try {
     /does not match its saved fingerprint or configuration/,
   );
   const savedBallot = JSON.parse(
-    stored.get(`acm-funding-vote-v5:${voteId}:packet:${org}`),
+    stored.get(`acm-funding-vote-v5:${authorityId}:packet:${org}`),
   );
   assert.deepEqual(Object.keys(savedBallot.choice).sort(), [
     "ciphertext",
@@ -347,12 +365,12 @@ try {
   ]);
   await assert.rejects(submitBallot(vote, org, "no"), /exact ballot/);
 
-  lifecycle({ action: "close", id: voteId });
-  const tallied = await status(voteId, "tallied");
+  lifecycle({ action: "close", id: authorityId });
+  const tallied = await status(authorityId, "tallied");
   assert.equal(tallied.outcome, "pass");
   const ballot = await recoverBallot(vote, org);
   assert.deepEqual(ballot.acknowledgement, expectedAcknowledgement);
-  assert.equal(localBallots(voteId, [org])[0].receipt, ballot.receipt);
+  assert.equal(localBallots(authorityId, [org])[0].receipt, ballot.receipt);
   const receipt = JSON.stringify(ballot.acknowledgement);
   const report = await verifyFundingVote(vote, vote.fingerprint, receipt);
   assert.equal(report.status, "SUCCESS");
@@ -372,7 +390,7 @@ try {
     ].map((name) => {
       const [status, , body] = dispatch({
         method: "GET",
-        path: `/elections/${voteId}/files/${name}`,
+        path: `/elections/${authorityId}/files/${name}`,
       });
       assert.equal(status, 200);
       const filename = name === "board.json" ? "board (1).json" : name;

@@ -67,15 +67,18 @@ the private authority object store and the authenticated Core registration table
 ### Shared QA deployment
 
 Both QA workflows use the same GitHub Actions concurrency group and call
-`make deploy_qa`. The deployment transfers existing voting resources from the
-shared Core state into `infra-core-api-voting` on its first run. Terraform keeps
-the resource IDs, table contents, and bucket objects. If the run stops after
-saving the new state, the next deployment checks that the copied module
-matches and finishes the transfer. This uses the existing QA deploy role.
-The role needs access to the new state key and its lockfile in the same bucket.
+`make deploy_qa`. Deployments require the established `infra-core-api-voting`
+state. They stop if the shared Core state tracks voting resources or if the
+separate plan would create, replace, or omit either voting table or the ballot
+bucket. Restore missing state from a backup or reconcile duplicate ownership
+before deploying. Both voting tables also have DynamoDB deletion protection.
 
-Core receives the voting configuration from the separate deployment. Older
-branches can replace the shared site. Their shared state no longer owns the
-voting tables or buckets after the transfer. Both voting tables also have
-DynamoDB deletion protection, and the deployment still checks the plans for
-voting resource removal or replacement.
+Core and voting deployments still use the shared QA AWS role. Historical
+workflow revisions run with their original deployment scripts. Preventing
+those revisions from changing voting resources requires a protected deployment
+entry point and AWS permissions scoped to each deployment.
+
+New votes and restarts get a fresh authority ID. Queue jobs, ballot
+files, and browser wallets use that ID, so a delayed job for a previous vote
+cannot reach a new vote that uses the same Core ID. Existing votes keep their
+original authority IDs and saved browser data.

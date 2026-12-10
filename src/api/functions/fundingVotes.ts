@@ -19,6 +19,8 @@ import {
 
 export interface StoredFundingVote {
   voteId: string;
+  // Existing votes use their original voteId on the authority.
+  authorityId?: string;
   restartedFrom?: string;
   title: string;
   description?: string;
@@ -36,6 +38,9 @@ export interface StoredFundingVote {
   amountCents?: number;
   requestingOrg?: OrganizationId;
 }
+
+const authorityIdFor = (vote: StoredFundingVote) =>
+  fundingVoteId.parse({ voteId: vote.authorityId ?? vote.voteId }).voteId;
 
 export const voteDigest = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -132,9 +137,14 @@ export async function saveFundingVote(
         ...(previous === undefined
           ? { ConditionExpression: "attribute_not_exists(voteId)" }
           : {
-              ConditionExpression: "revision = :revision",
+              ConditionExpression: vote.authorityId
+                ? "revision = :revision AND authorityId = :authorityId"
+                : "revision = :revision AND attribute_not_exists(authorityId)",
               ExpressionAttributeValues: {
                 ":revision": { N: String(previous) },
+                ...(vote.authorityId && {
+                  ":authorityId": { S: vote.authorityId },
+                }),
               },
             }),
       }),
@@ -156,9 +166,8 @@ export async function authorityStatus(vote: StoredFundingVote) {
   if (!origin) {
     return undefined;
   }
-  const { voteId } = fundingVoteId.parse(vote);
   const statusUrl = new URL(origin);
-  statusUrl.pathname = `${statusUrl.pathname.replace(/\/$/, "")}/elections/${voteId}`;
+  statusUrl.pathname = `${statusUrl.pathname.replace(/\/$/, "")}/elections/${authorityIdFor(vote)}`;
   const response = await fetch(statusUrl, {
     redirect: "error",
     signal: AbortSignal.timeout(4000),
@@ -184,6 +193,7 @@ export async function presentFundingVote(
       : phase;
   return {
     voteId: vote.voteId,
+    authorityId: vote.authorityId,
     restartedFrom: vote.restartedFrom,
     title: vote.title,
     description: vote.description,
@@ -212,12 +222,13 @@ export async function notifyFundingVote(
   vote: StoredFundingVote,
   action: "prepare" | "close",
 ) {
+  const id = authorityIdFor(vote);
   const command =
     action === "close"
-      ? { action, id: vote.voteId }
+      ? { action, id }
       : {
           action,
-          id: vote.voteId,
+          id,
           request: {
             title: vote.title,
             roster_size: vote.organizations.length,

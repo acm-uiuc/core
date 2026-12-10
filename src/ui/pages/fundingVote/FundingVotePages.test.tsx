@@ -34,7 +34,10 @@ const guard = vi.hoisted(() => ({
 }));
 
 vi.mock("@ui/util/api", () => ({ useApi: () => core }));
-vi.mock("./ballotClient", () => ballots);
+vi.mock(import("./ballotClient"), async (importOriginal) => ({
+  ...(await importOriginal()),
+  ...ballots,
+}));
 vi.mock("@ui/components/AuthGuard", () => ({
   AuthGuard: ({
     children,
@@ -251,28 +254,39 @@ describe("Funding vote detail", () => {
     expect(ballots.preloadBallot).not.toHaveBeenCalled();
   });
 
-  it("sends only the organization's public commitment during registration", async () => {
-    const user = userEvent.setup();
-    core.get.mockResolvedValue({
-      data: { ...vote, stage: "registration", registeredOrgs: [] },
-    });
-    core.put.mockResolvedValue({ data: { ...vote, stage: "registration" } });
-    ballots.prepareCredential.mockResolvedValue(vote.proposalBinding);
-    renderAt(detailPath);
+  it.each([
+    { kind: "existing", authorityId: undefined },
+    { kind: "new", authorityId: "621a2418-9ca9-4883-ae74-dc5d8e7232f5" },
+  ])(
+    "registers the public commitment for a $kind vote",
+    async ({ authorityId }) => {
+      const user = userEvent.setup();
+      const registration = { ...vote, authorityId, stage: "registration" };
+      core.get.mockResolvedValue({
+        data: { ...registration, registeredOrgs: [] },
+      });
+      core.put.mockResolvedValue({ data: registration });
+      ballots.prepareCredential.mockResolvedValue(vote.proposalBinding);
+      renderAt(detailPath);
 
-    await user.click(
-      await screen.findByRole("button", { name: "Register this device" }),
-    );
-    expect(
-      await screen.findByRole("button", { name: "Credential registered" }),
-    ).toBeDisabled();
-    expect(ballots.prepareCredential).toHaveBeenCalledWith(vote.voteId, "S02");
-    expect(ballots.preloadBallot).not.toHaveBeenCalled();
-    expect(core.put).toHaveBeenCalledWith(`${apiPath}/registration`, {
-      orgId: "S02",
-      commitment: vote.proposalBinding,
-    });
-  });
+      await user.click(
+        await screen.findByRole("button", { name: "Register this device" }),
+      );
+      expect(
+        await screen.findByRole("button", { name: "Credential registered" }),
+      ).toBeDisabled();
+      expect(ballots.prepareCredential).toHaveBeenCalledWith(
+        authorityId ?? vote.voteId,
+        "S02",
+      );
+      expect(ballots.preloadBallot).not.toHaveBeenCalled();
+      expect(core.put).toHaveBeenCalledWith(`${apiPath}/registration`, {
+        orgId: "S02",
+        commitment: vote.proposalBinding,
+        authorityId,
+      });
+    },
+  );
 
   it("submits through the anonymous ballot client after confirmation", async () => {
     const user = userEvent.setup();
@@ -300,6 +314,25 @@ describe("Funding vote detail", () => {
     expect(
       screen.queryByRole("button", { name: "Download public record" }),
     ).toBeNull();
+  });
+
+  it("rejects a ballot confirmation for a superseded vote", async () => {
+    const user = userEvent.setup();
+    renderAt(detailPath);
+    await user.click(await screen.findByRole("button", { name: "Yes" }));
+    core.get.mockResolvedValue({
+      data: { ...vote, authorityId: "621a2418-9ca9-4883-ae74-dc5d8e7232f5" },
+    });
+    const dialog = await screen.findByRole("dialog");
+    await user.click(
+      within(dialog).getByRole("button", { name: "Submit vote" }),
+    );
+    expect(
+      await screen.findByText(
+        "This vote has changed. Refresh the page to continue.",
+      ),
+    ).toBeVisible();
+    expect(ballots.submitBallot).not.toHaveBeenCalled();
   });
 
   it.each([

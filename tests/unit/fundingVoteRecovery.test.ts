@@ -6,10 +6,13 @@ import {
   QueryCommand,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
+import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { mockClient } from "aws-sdk-client-mock";
 import { afterAll, afterEach, beforeEach, expect, test, vi } from "vitest";
 import {
   authorityStatus,
+  notifyFundingVote,
+  saveFundingVote,
   type StoredFundingVote,
 } from "../../src/api/functions/fundingVotes.js";
 import { isAtLimit } from "../../src/api/functions/rateLimit.js";
@@ -27,6 +30,7 @@ const tester = `tester:${testerEmail}`;
 vi.stubEnv("FUNDING_VOTE_TESTER_EMAIL", testerEmail);
 const app = await init();
 const database = mockClient(DynamoDBClient);
+const queue = mockClient(SQSClient);
 const records = new Map<string, StoredFundingVote>();
 const votingLeads = new Map<string, string>();
 
@@ -66,10 +70,13 @@ beforeEach(() => {
     const record = unmarshall(input.Item!) as StoredFundingVote;
     const previous = records.get(record.voteId);
     const expected = input.ExpressionAttributeValues?.[":revision"]?.N;
+    const expectedAuthority =
+      input.ExpressionAttributeValues?.[":authorityId"]?.S;
     if (
       expected === undefined
         ? previous
-        : previous?.revision !== Number(expected)
+        : previous?.revision !== Number(expected) ||
+          previous?.authorityId !== expectedAuthority
     ) {
       throw new ConditionalCheckFailedException({ $metadata: {} });
     }
@@ -81,6 +88,7 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllGlobals());
 afterAll(async () => {
   await app.close();
+  queue.restore();
   vi.unstubAllEnvs();
 });
 
@@ -153,14 +161,19 @@ test("only the configured tester can register for the test seat when selected", 
   const orgVote = await create({ title: "Approve workshop budget" });
   expect(testVote.statusCode).toBe(201);
   expect(orgVote.statusCode).toBe(201);
-  const register = (id: string, username: string, orgId: string) =>
+  const register = (
+    id: string,
+    username: string,
+    orgId: string,
+    authorityId?: string,
+  ) =>
     app.inject({
       method: "PUT",
       url: `${createUrl}/${id}/registration`,
       headers: {
         authorization: `Bearer ${createJwt(undefined, ["1"], username)}`,
       },
-      payload: { orgId, commitment: "ab".repeat(32) },
+      payload: { orgId, commitment: "ab".repeat(32), authorityId },
     });
 
   const testId = testVote.json().voteId;
@@ -173,7 +186,17 @@ test("only the configured tester can register for the test seat when selected", 
   expect(
     (await register(orgVote.json().voteId, testerEmail, tester)).statusCode,
   ).toBe(404);
-  const response = await register(testId, testerEmail, tester);
+  expect((await register(testId, testerEmail, tester)).statusCode).toBe(409);
+  expect(
+    (await register(testId, testerEmail, tester, orgVote.json().authorityId))
+      .statusCode,
+  ).toBe(409);
+  const response = await register(
+    testId,
+    testerEmail,
+    tester,
+    testVote.json().authorityId,
+  );
   expect(response.statusCode).toBe(200);
   expect(response.json()).toMatchObject({
     organizations: [tester],
@@ -230,6 +253,52 @@ test("creates only one vote when submission is retried with the same ID", async 
     409,
   );
   expect(records.size).toBe(2);
+});
+
+test("routes delayed jobs and retries to the original authority after reuse of a Core ID", async () => {
+  addVotingLead();
+  queue.reset();
+  queue.on(SendMessageCommand).resolves({});
+  const previousQueue = process.env.FUNDING_VOTE_JOBS_QUEUE;
+  vi.stubEnv("FUNDING_VOTE_JOBS_QUEUE", "https://queue.example.test/qa");
+  const id = "365ad385-6588-44f8-a9b2-45de4dffd582";
+  const input = { voteId: id, title: "Approve workshop budget" };
+  try {
+    expect((await create(input)).statusCode).toBe(201);
+    const old = records.get(id)!;
+    records.delete(id);
+    expect((await create(input)).statusCode).toBe(201);
+    const current = records.get(id)!;
+    expect(old.authorityId).toBeDefined();
+    expect(current.authorityId).toBeDefined();
+    expect(old.authorityId).not.toBe(current.authorityId);
+    expect(
+      await saveFundingVote(new DynamoDBClient({}), { ...old, revision: 1 }, 0),
+    ).toBe(false);
+    expect(records.get(id)).toEqual(current);
+    await notifyFundingVote(old, "prepare");
+    await notifyFundingVote(current, "prepare");
+    await notifyFundingVote(old, "close");
+    await notifyFundingVote(current, "close");
+    const jobs = queue
+      .commandCalls(SendMessageCommand)
+      .map(({ args: [command] }) => JSON.parse(command.input.MessageBody!));
+    expect(jobs).toMatchObject([
+      { action: "prepare", id: old.authorityId },
+      { action: "prepare", id: current.authorityId },
+      { action: "close", id: old.authorityId },
+      { action: "close", id: current.authorityId },
+    ]);
+    const fetchStatus = vi.fn(async () => new Response(null, { status: 404 }));
+    vi.stubGlobal("fetch", fetchStatus);
+    await authorityStatus({ ...current, phase: "preparing" });
+    expect(fetchStatus).toHaveBeenCalledWith(
+      new URL(`https://votes.example.com/elections/${current.authorityId}`),
+      expect.any(Object),
+    );
+  } finally {
+    vi.stubEnv("FUNDING_VOTE_JOBS_QUEUE", previousQueue);
+  }
 });
 
 test("rejects missing, blank or oversized titles and requires a manager", async () => {

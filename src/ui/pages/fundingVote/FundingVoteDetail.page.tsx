@@ -248,7 +248,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
           <Button
             loading={submitting}
             onClick={() =>
-              void saveBallot(() => api.recoverBallot(vote.voteId, orgId))
+              void saveBallot(() => api.recoverBallot(vote, orgId))
             }
           >
             Recover Vote Receipt
@@ -268,7 +268,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
               setError(null);
               setSubmitting(true);
               try {
-                onVoteChanged(await api.register(vote.voteId, orgId));
+                onVoteChanged(await api.register(vote, orgId));
               } catch (error) {
                 setError(errorMessage(error));
               } finally {
@@ -367,9 +367,7 @@ export const VoteSection: React.FC<VoteSectionProps> = ({
             <Button
               onClick={() =>
                 choice &&
-                void saveBallot(() =>
-                  api.castBallot(vote.voteId, orgId, choice),
-                )
+                void saveBallot(() => api.castBallot(vote, orgId, choice))
               }
               loading={submitting}
             >

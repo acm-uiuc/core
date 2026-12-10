@@ -33,6 +33,7 @@ export interface FundingVote {
   scheme: "acm-voting-v5";
   proposalBinding: string;
   authorityUrl?: string;
+  authorityId?: string;
   eligibleOrgs: FundingVoteOrganizationId[];
   registeredOrgs: FundingVoteOrganizationId[];
   voteId: string;
@@ -117,7 +118,7 @@ export interface FundingVoteApi {
   listVotes: () => Promise<FundingVote[]>;
   listEligibleOrganizations: () => Promise<FundingVoteOrganizationOption[]>;
   register: (
-    voteId: string,
+    vote: FundingVote,
     orgId: FundingVoteOrganizationId,
   ) => Promise<FundingVote>;
   createVote: (input: FundingVoteCreate) => Promise<FundingVote>;
@@ -143,11 +144,11 @@ export interface FundingVoteApi {
     org: FundingVoteOrganizationId,
   ) => Promise<void>;
   recoverBallot: (
-    voteId: string,
+    vote: FundingVote,
     orgId: FundingVoteOrganizationId,
   ) => Promise<MyBallot>;
   castBallot: (
-    voteId: string,
+    vote: FundingVote,
     orgId: FundingVoteOrganizationId,
     choice: BallotChoice,
   ) => Promise<MyBallot>;

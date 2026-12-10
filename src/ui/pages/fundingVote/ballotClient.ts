@@ -151,10 +151,12 @@ function execute<T>(input: ProofInput, provingKey?: ArrayBuffer): Promise<T> {
 }
 
 const storage = (
-  voteId: string,
+  authorityId: string,
   kind: string,
   org: FundingVoteOrganizationId,
-) => `acm-funding-vote-v5:${voteId}:${kind}:${org}`;
+) => `acm-funding-vote-v5:${authorityId}:${kind}:${org}`;
+export const ballotAuthorityId = (vote: FundingVote) =>
+  vote.authorityId ?? vote.voteId;
 const read = <T>(key: string): T | undefined => {
   const value = localStorage.getItem(key);
   return value === null ? undefined : (JSON.parse(value) as T);
@@ -264,10 +266,10 @@ async function readPendingBallot(key: string) {
 }
 
 export async function prepareCredential(
-  voteId: string,
+  authorityId: string,
   org: FundingVoteOrganizationId,
 ) {
-  const key = storage(voteId, "credential", org);
+  const key = storage(authorityId, "credential", org);
   return navigator.locks.request(key, async () => {
     const previous = await readCredential(key);
     if (previous) {
@@ -288,11 +290,11 @@ export async function prepareCredential(
 }
 
 export const localBallots = (
-  voteId: string,
+  authorityId: string,
   organizations: FundingVoteOrganizationId[],
 ) =>
   organizations.flatMap((org) => {
-    const ballot = read<MyBallot>(storage(voteId, "receipt", org));
+    const ballot = read<MyBallot>(storage(authorityId, "receipt", org));
     return ballot ? [ballot] : [];
   });
 
@@ -301,7 +303,9 @@ export function hasPendingBallot(
   org: FundingVoteOrganizationId,
 ) {
   try {
-    const pending = read<Pending>(storage(vote.voteId, "packet", org));
+    const pending = read<Pending>(
+      storage(ballotAuthorityId(vote), "packet", org),
+    );
     return pending?.packet?.fingerprint === vote.fingerprint;
   } catch {
     return false;
@@ -309,7 +313,8 @@ export function hasPendingBallot(
 }
 
 function endpoint(vote: FundingVote, path: string) {
-  if (!vote.authorityUrl || !/^[0-9a-f-]{36}$/.test(vote.voteId)) {
+  const authorityId = ballotAuthorityId(vote);
+  if (!vote.authorityUrl || !/^[0-9a-f-]{36}$/.test(authorityId)) {
     throw new Error("Voting service is unavailable.");
   }
   const origin = new URL(vote.authorityUrl);
@@ -320,7 +325,7 @@ function endpoint(vote: FundingVote, path: string) {
     throw new Error("Invalid voting service address.");
   }
   return new URL(
-    `elections/${vote.voteId}/${path}`,
+    `elections/${authorityId}/${path}`,
     vote.authorityUrl.replace(/\/?$/, "/"),
   );
 }
@@ -488,7 +493,7 @@ let preparedAuthorization:
 function prepareAuthorization(vote: FundingVote) {
   const id = JSON.stringify([
     vote.authorityUrl,
-    vote.voteId,
+    ballotAuthorityId(vote),
     vote.fingerprint,
     vote.proposalBinding,
   ]);
@@ -523,7 +528,11 @@ export async function preloadBallot(
   vote: FundingVote,
   org: FundingVoteOrganizationId,
 ) {
-  if (localStorage.getItem(storage(vote.voteId, "credential", org)) !== null) {
+  if (
+    localStorage.getItem(
+      storage(ballotAuthorityId(vote), "credential", org),
+    ) !== null
+  ) {
     await prepareAuthorization(vote);
   }
 }
@@ -580,7 +589,8 @@ export async function submitBallot(
   org: FundingVoteOrganizationId,
   choice: BallotChoice,
 ) {
-  const key = storage(vote.voteId, "packet", org);
+  const authorityId = ballotAuthorityId(vote);
+  const key = storage(authorityId, "packet", org);
   return navigator.locks.request(key, async () => {
     const rootFingerprint = vote.fingerprint;
     const existing = await readPendingBallot(key);
@@ -603,7 +613,7 @@ export async function submitBallot(
     }
 
     const wallet = await readCredential(
-      storage(vote.voteId, "credential", org),
+      storage(authorityId, "credential", org),
     );
     const authorization = wallet && (await prepareAuthorization(vote));
     if (
@@ -639,7 +649,7 @@ export async function recoverBallot(
   vote: FundingVote,
   org: FundingVoteOrganizationId,
 ) {
-  const key = storage(vote.voteId, "packet", org);
+  const key = storage(ballotAuthorityId(vote), "packet", org);
   return navigator.locks.request(key, async () => {
     const pending = await readPendingBallot(key);
     if (!pending || pending.packet.fingerprint !== vote.fingerprint) {
@@ -675,7 +685,7 @@ async function submitPendingBallot(
     acknowledgement: ack,
     submittedAt: new Date().toISOString(),
   };
-  write(storage(vote.voteId, "receipt", org), ballot);
+  write(storage(ballotAuthorityId(vote), "receipt", org), ballot);
   return ballot;
 }
 

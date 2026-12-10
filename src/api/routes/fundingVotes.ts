@@ -206,6 +206,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
       }
       const vote: StoredFundingVote = {
         voteId,
+        authorityId: randomUUID(),
         title,
         description,
         createdBy: request.username,
@@ -234,7 +235,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
       onRequest: fastify.authorizeFromSchema,
     },
     assertAuthenticated(async (request, reply) => {
-      const { orgId, commitment } = request.body;
+      const { orgId, commitment, authorityId } = request.body;
       const eligible = await eligibleForUser(request.username);
       if (!eligible.has(orgId)) {
         throw new UnauthorizedError({
@@ -245,6 +246,11 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
         const vote = await readFundingVote(voteDb, request.params.voteId);
         if (!vote || !vote.organizations.includes(orgId)) {
           return reply.code(404).send({ message: "Vote not found." });
+        }
+        if (vote.authorityId !== authorityId) {
+          return reply.code(409).send({
+            message: "This vote has changed. Refresh the page to register.",
+          });
         }
         if (vote.commitments[orgId] === commitment) {
           return reply.send(
@@ -400,6 +406,7 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
         }
         const next: StoredFundingVote = {
           voteId: nextId,
+          authorityId: randomUUID(),
           restartedFrom: voteId,
           title: vote.title,
           description: vote.description,

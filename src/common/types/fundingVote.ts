@@ -62,6 +62,7 @@ export const fundingVoteCreate = z.object({
 export const fundingVoteRegistration = z.object({
   orgId: fundingVoteOrganizationId,
   commitment: sha256Hex,
+  authorityId: z.uuidv4().optional(),
 });
 
 export const fundingVoteId = z.object({ voteId: z.uuid() });
