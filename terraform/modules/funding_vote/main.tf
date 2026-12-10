@@ -9,9 +9,10 @@ data "aws_partition" "current" {}
 data "aws_caller_identity" "current" {}
 
 resource "aws_dynamodb_table" "core" {
-  name         = "${var.name}-core"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "voteId"
+  name                        = "${var.name}-core"
+  billing_mode                = "PAY_PER_REQUEST"
+  deletion_protection_enabled = true
+  hash_key                    = "voteId"
 
   attribute {
     name = "voteId"
@@ -20,9 +21,10 @@ resource "aws_dynamodb_table" "core" {
 }
 
 resource "aws_dynamodb_table" "authority" {
-  name         = "${var.name}-authority"
-  billing_mode = "PAY_PER_REQUEST"
-  hash_key     = "id"
+  name                        = "${var.name}-authority"
+  billing_mode                = "PAY_PER_REQUEST"
+  deletion_protection_enabled = true
+  hash_key                    = "id"
 
   attribute {
     name = "id"
@@ -32,6 +34,10 @@ resource "aws_dynamodb_table" "authority" {
 
 resource "aws_s3_bucket" "files" {
   bucket_prefix = "${var.name}-"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_public_access_block" "files" {
@@ -44,6 +50,10 @@ resource "aws_s3_bucket_public_access_block" "files" {
 
 resource "aws_s3_bucket" "access_logs" {
   bucket_prefix = "${var.name}-logs-"
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "aws_s3_bucket_public_access_block" "access_logs" {
@@ -286,12 +296,4 @@ output "core_environment" {
     FUNDING_VOTE_JOBS_QUEUE    = aws_sqs_queue.jobs.url
     FUNDING_VOTE_AUTHORITY_URL = aws_lambda_function_url.intake.function_url
   }
-}
-
-output "intake_url" {
-  value = aws_lambda_function_url.intake.function_url
-}
-
-output "jobs_queue_url" {
-  value = aws_sqs_queue.jobs.url
 }

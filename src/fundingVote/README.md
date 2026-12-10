@@ -35,8 +35,8 @@ requires the voting service to be deployed to QA and the applicable Core roles.
 The QA workflow builds and packages both the browser and Linux variants from this
 directory via `make build_funding_vote`. `make deploy_qa` restores the native
 program's executable permission after the build artifact is downloaded. The
-QA Terraform module creates an independent ballot entrance, SQS
-worker, DynamoDB heads and S3 files. Store one current election revision in
+QA Terraform module runs the ballot entrance, SQS worker, DynamoDB tables,
+and S3 buckets in a separate state. Store one current election revision in
 DynamoDB; public output becomes readable only after that revision points to the
 winning frozen board. The cutoff check rejects late intake independently of the
 background schedule.
@@ -64,16 +64,18 @@ reassembled by downloading each file served by the authority.
 Wallets and live data are excluded from source. The public bundle is distinct from
 the private authority object store and the authenticated Core registration table.
 
-### Protecting voting resources during shared QA deployments
+### Shared QA deployment
 
-Both QA deployment jobs call `make deploy_qa`. It inspects the saved plan
-before applying it and stops if any managed resource in `module.funding_vote`
-would be deleted, replaced, or removed from Terraform management. Keeping the
-existing resources in the plan lets normal voting deployments proceed.
+Both QA workflows use the same GitHub Actions concurrency group and call
+`make deploy_qa`. The deployment transfers existing voting resources from the
+shared Core state into `infra-core-api-voting` on its first run. Terraform keeps
+the resource IDs, table contents, and bucket objects. If the run stops after
+saving the new state, the next deployment checks that the copied module
+matches and finishes the transfer. This uses the existing QA deploy role.
+The role needs access to the new state key and its lockfile in the same bucket.
 
-Before resuming shared deployments, a repository administrator should enable
-required review on the `AWS QA` GitHub environment and disallow bypassing that
-protection. Approve only runs whose checked-out revision uses the guarded
-`make deploy_qa`, including PR builds, release builds, and reruns. Cancel queued
-or in-progress jobs that still use the old recipe. Old workflow revisions
-otherwise retain their original deployment behavior.
+Core receives the voting configuration from the separate deployment. Older
+branches can replace the shared site. Their shared state no longer owns the
+voting tables or buckets after the transfer. Both voting tables also have
+DynamoDB deletion protection, and the deployment still checks the plans for
+voting resource removal or replacement.

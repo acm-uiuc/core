@@ -81,6 +81,7 @@ deploy_qa:
 	bash terraform/deploy-qa.sh $(current_active_region)
 
 init_terraform:
+	terraform -chdir=terraform/envs/qa-voting init
 	terraform -chdir=terraform/envs/qa init
 	terraform -chdir=terraform/envs/prod init
 
@@ -92,6 +93,10 @@ test_live_integration: install
 
 test_unit: install
 	yarn lint
+	terraform -chdir=terraform/envs/qa-voting init -reconfigure -backend=false -lockfile=readonly
+	terraform -chdir=terraform/envs/qa-voting fmt -check
+	terraform -chdir=terraform/envs/qa-voting validate
+	terraform -chdir=terraform/modules/funding_vote fmt -check
 	terraform -chdir=terraform/envs/qa init -reconfigure -backend=false -upgrade
 	terraform -chdir=terraform/envs/qa fmt -check
 	terraform -chdir=terraform/envs/qa validate
@@ -112,9 +117,11 @@ prod_health_check:
 	curl -f https://core.acm.illinois.edu/api/v1/healthz && curl -f https://core.acm.illinois.edu
 
 lock_terraform:
+	terraform -chdir=terraform/envs/qa-voting providers lock -platform=windows_amd64 -platform=darwin_amd64 -platform=darwin_arm64 -platform=linux_amd64 -platform=linux_arm64
 	terraform -chdir=terraform/envs/qa providers lock -platform=windows_amd64 -platform=darwin_amd64 -platform=darwin_arm64 -platform=linux_amd64 -platform=linux_arm64
 	terraform -chdir=terraform/envs/prod providers lock -platform=windows_amd64 -platform=darwin_amd64 -platform=darwin_arm64 -platform=linux_amd64 -platform=linux_arm64
 
 upgrade_terraform:
+	terraform -chdir=terraform/envs/qa-voting init -reconfigure -backend=false -upgrade
 	terraform -chdir=terraform/envs/qa init -reconfigure -backend=false -upgrade
 	terraform -chdir=terraform/envs/prod init -reconfigure -backend=false -upgrade

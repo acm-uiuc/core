@@ -6,7 +6,7 @@ terraform {
     }
   }
 
-  required_version = ">= 1.2"
+  required_version = ">= 1.10"
 
   backend "s3" {
     bucket       = "427040638965-terraform-state"
@@ -108,10 +108,13 @@ module "certificateIssuer" {
   SecondaryRegions = toset(["us-west-2"])
 }
 
-module "funding_vote" {
-  source          = "../../modules/funding_vote"
-  name            = "${var.ProjectId}-vote"
-  browser_origins = ["https://${var.CorePublicDomain}", "http://localhost:5173", "http://127.0.0.1:5173"]
+# Normal QA deployment transfers this module's state before applying Core.
+removed {
+  from = module.funding_vote
+
+  lifecycle {
+    destroy = false
+  }
 }
 
 module "lambdas" {
@@ -124,8 +127,8 @@ module "lambdas" {
   PreviousOriginVerifyKeyExpiresAt = module.origin_verify.previous_invalid_time
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
-  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : module.funding_vote.core_policy }
-  AdditionalApiEnvironment         = merge(module.funding_vote.core_environment, local.voting_test_environment)
+  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : var.funding_vote.core_policy }
+  AdditionalApiEnvironment         = merge(var.funding_vote.core_environment, local.voting_test_environment)
 }
 
 module "frontend" {
@@ -170,8 +173,8 @@ module "lambdas_usw2" {
   PreviousOriginVerifyKeyExpiresAt = module.origin_verify.previous_invalid_time
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
-  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : module.funding_vote.core_policy }
-  AdditionalApiEnvironment         = merge(module.funding_vote.core_environment, local.voting_test_environment)
+  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : var.funding_vote.core_policy }
+  AdditionalApiEnvironment         = merge(var.funding_vote.core_environment, local.voting_test_environment)
 }
 
 module "sqs_queues_usw2" {
@@ -362,9 +365,9 @@ moved {
 }
 
 output "funding_vote_intake_url" {
-  value = module.funding_vote.intake_url
+  value = var.funding_vote.core_environment.FUNDING_VOTE_AUTHORITY_URL
 }
 
 output "funding_vote_jobs_queue_url" {
-  value = module.funding_vote.jobs_queue_url
+  value = var.funding_vote.core_environment.FUNDING_VOTE_JOBS_QUEUE
 }
