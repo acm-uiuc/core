@@ -78,11 +78,7 @@ deploy_prod:
 
 deploy_qa:
 	chmod 0755 dist/fundingVote/voting-core
-	@echo "Deploying Terraform..."
-	terraform -chdir=terraform/envs/qa init -lockfile=readonly
-	terraform -chdir=terraform/envs/qa plan -out=tfplan -var="current_active_region=$(current_active_region)"
-	terraform -chdir=terraform/envs/qa apply -auto-approve tfplan
-	rm terraform/envs/qa/tfplan
+	bash terraform/deploy-qa.sh $(current_active_region)
 
 init_terraform:
 	terraform -chdir=terraform/envs/qa init

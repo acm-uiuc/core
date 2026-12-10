@@ -63,3 +63,17 @@ reassembled by downloading each file served by the authority.
 
 Wallets and live data are excluded from source. The public bundle is distinct from
 the private authority object store and the authenticated Core registration table.
+
+### Protecting voting resources during shared QA deployments
+
+Both QA deployment jobs call `make deploy_qa`. It inspects the saved plan
+before applying it and stops if any managed resource in `module.funding_vote`
+would be deleted, replaced, or removed from Terraform management. Keeping the
+existing resources in the plan lets normal voting deployments proceed.
+
+Before resuming shared deployments, a repository administrator should enable
+required review on the `AWS QA` GitHub environment and disallow bypassing that
+protection. Approve only runs whose checked-out revision uses the guarded
+`make deploy_qa`, including PR builds, release builds, and reruns. Cancel queued
+or in-progress jobs that still use the old recipe. Old workflow revisions
+otherwise retain their original deployment behavior.

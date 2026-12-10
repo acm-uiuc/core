@@ -133,6 +133,7 @@ jobs:
         uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: 1.12.2
+          terraform_wrapper: false
 
       - name: Restore Yarn Cache
         uses: actions/cache@v5
