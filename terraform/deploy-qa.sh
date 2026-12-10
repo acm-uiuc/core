@@ -96,7 +96,17 @@ migrate_voting_state() {
     echo "Voting state migration stopped because the saved destination does not match the expected migration." >&2
     return 1
   fi
-  if ! cmp -s "$shared" "$work_dir/shared-current.tfstate"; then
+  # Terraform can serialize the same check results in a different order on each pull.
+  if ! jq -es '
+    def order_checks:
+      if (.check_results | type) == "array" then
+        .check_results |= (
+          map(if (.objects | type) == "array" then .objects |= sort_by(.object_addr) else . end)
+          | sort_by(.object_kind, .config_addr)
+        )
+      else . end;
+    length == 2 and ((.[0] | order_checks) == (.[1] | order_checks))
+  ' "$shared" "$work_dir/shared-current.tfstate" >/dev/null; then
     echo "Voting state migration stopped because shared state changed during the transfer." >&2
     return 1
   fi
