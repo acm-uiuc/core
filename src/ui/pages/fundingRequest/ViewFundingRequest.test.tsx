@@ -405,3 +405,78 @@ describe("ViewFundingRequestPage treasurer view", () => {
     expect(await screen.findByText(/has been finalized/)).toBeVisible();
   });
 });
+
+describe("ViewFundingRequestPage withdrawing", () => {
+  const mockData = (overrides: Record<string, unknown> = {}) =>
+    mockGet.mockImplementation(async (url: string) => ({
+      data: url.endsWith("/history")
+        ? historyData
+        : { ...requestData, ...overrides },
+    }));
+
+  const withdrawButton = () =>
+    screen.queryByRole("button", { name: "Withdraw funding request" });
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockPost.mockReset();
+    auth.orgRolesFromLogin = [];
+    auth.cache = null;
+    vi.mocked(getUserRoles).mockResolvedValue([]);
+    mockData();
+  });
+
+  it("lets a lead of the org withdraw an open request", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    renderPage();
+    await screen.findByText("This request is editable");
+    expect(withdrawButton()).toBeVisible();
+  });
+
+  it("doesn't offer withdraw to someone who doesn't lead the org", async () => {
+    auth.orgRolesFromLogin = [{ org: "S01", role: "LEAD" }];
+    renderPage();
+    await screen.findByText("Pizza for our workshop.");
+    expect(withdrawButton()).toBeNull();
+  });
+
+  it("doesn't offer withdraw to the treasurer", async () => {
+    vi.mocked(getUserRoles).mockResolvedValue([AppRoles.FUNDING_REQUEST_ADMIN]);
+    renderPage();
+    await screen.findByText("Update Status");
+    expect(withdrawButton()).toBeNull();
+  });
+
+  it("doesn't offer withdraw once the request is approved", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    mockData({
+      status: FundingRequestStatus.APPROVED,
+      approvedAmountCents: 10000,
+    });
+    renderPage();
+    await screen.findByText("$100.00");
+    expect(withdrawButton()).toBeNull();
+  });
+
+  it("withdraws with a reason and reloads the request", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    mockPost.mockResolvedValue({ data: { id: "req-1", status: "withdrawn" } });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("This request is editable");
+    await user.click(withdrawButton()!);
+    await user.type(
+      screen.getByLabelText(/Reason for withdrawing/),
+      "The event was canceled.",
+    );
+    await user.click(screen.getByRole("button", { name: "Withdraw" }));
+
+    await waitFor(() =>
+      expect(mockPost).toHaveBeenCalledWith(
+        "/api/v1/fundingRequests/req-1/withdraw",
+        { reason: "The event was canceled." },
+      ),
+    );
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(4));
+  });
+});

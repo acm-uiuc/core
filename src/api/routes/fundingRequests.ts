@@ -7,7 +7,6 @@ import {
   BaseError,
   DatabaseInsertError,
   InternalServerError,
-  NotImplementedError,
   ResourceConflictError,
   UnauthorizedError,
   ValidationError,
@@ -40,7 +39,9 @@ import {
   fundingRequestPostResponse,
   FundingRequestStatus,
   fundingRequestStatusUpdateSchema,
+  fundingRequestWithdrawSchema,
   getNextFundingRequestStatuses,
+  isWithdrawableFundingRequestStatus,
   formatFundingRequestStatus,
   isEditableFundingRequestStatus,
 } from "common/types/fundingRequest.js";
@@ -70,12 +71,17 @@ async function assertCanManageFundingRequest({
   fastify,
   request,
   orgId,
+  allowTreasurer = true,
 }: {
   fastify: FastifyInstance;
   request: FastifyRequest;
   orgId: OrganizationId;
+  allowTreasurer?: boolean;
 }): Promise<void> {
-  if (request.userRoles?.has(AppRoles.FUNDING_REQUEST_ADMIN)) {
+  if (
+    allowTreasurer &&
+    request.userRoles?.has(AppRoles.FUNDING_REQUEST_ADMIN)
+  ) {
     return;
   }
   if (!request.username) {
@@ -611,22 +617,135 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // POST /fundingRequests/:requestId/withdraw — withdraw a request
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
     "/:requestId/withdraw",
     {
       schema: withRoles(
-        [],
+        [AppRoles.AT_LEAST_ONE_ORG_MANAGER],
         withTags(["Funding Requests"], {
-          summary: "Withdraw a funding request.",
+          summary:
+            "Withdraw a funding request. Only a lead of the request's organization can withdraw it, while it is submitted or needs an update.",
           params: requestIdParams,
+          body: fundingRequestWithdrawSchema,
+          response: {
+            201: {
+              description: "The funding request was withdrawn.",
+              content: {
+                "application/json": {
+                  schema: z.object({
+                    id: z.string(),
+                    status: z.literal(FundingRequestStatus.WITHDRAWN),
+                  }),
+                },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const { requestId } = request.params;
+      const { reason } = request.body;
+      const existing = await getAccessibleFundingRequestRow({
+        requestId,
+        username: request.username,
+        userRoles: request.userRoles,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        url: request.url,
+      });
+      await assertCanManageFundingRequest({
+        fastify,
+        request,
+        orgId: existing.orgId,
+        allowTreasurer: false,
+      });
+      if (!isWithdrawableFundingRequestStatus(existing.currentStatus)) {
+        throw new ResourceConflictError({
+          message: `A funding request can't be withdrawn while it is "${formatFundingRequestStatus(existing.currentStatus)}".`,
+        });
+      }
+
+      const items = buildFundingRequestStatusItems({
+        existing,
+        status: FundingRequestStatus.WITHDRAWN,
+        notes: reason,
+        updatedBy: request.username,
+        now: new Date().toISOString(),
+      });
+      const logStatement = buildAuditLogTransactPut({
+        entry: {
+          module: Modules.FUNDING_REQUESTS,
+          actor: request.username,
+          target: `${existing.semesterId}/${requestId}`,
+          requestId: request.id,
+          message: "Withdrew funding request.",
+        },
+      });
+      try {
+        await fastify.dynamoClient.send(
+          new TransactWriteItemsCommand({
+            TransactItems: [...items, ...(logStatement ? [logStatement] : [])],
+          }),
+        );
+      } catch (e) {
+        if (e instanceof BaseError) {
+          throw e;
+        }
+        if (
+          e instanceof TransactionCanceledException &&
+          e.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed"
+        ) {
+          throw new ResourceConflictError({
+            message:
+              "This funding request changed before it could be withdrawn. Reload the page and try again.",
+          });
+        }
+        request.log.error(e);
+        throw new DatabaseInsertError({
+          message: "Could not withdraw funding request.",
+        });
+      }
+
+      try {
+        const sqsPayload: SQSPayload<AvailableSQSFunctions.EmailNotifications> =
+          {
+            function: AvailableSQSFunctions.EmailNotifications,
+            metadata: { initiator: request.username, reqId: request.id },
+            payload: {
+              to: [notificationRecipients[fastify.runEnvironment].Treasurer],
+              subject: "Funding Request Withdrawn",
+              content: `The funding request "${existing.title}" for ${formatCentsAsUsd(existing.requestedAmountCents)} from ${Organizations[existing.orgId].name} was withdrawn.\n\nReason:\n${reason}`,
+              callToActionButton: {
+                name: "View Funding Request",
+                url: `${fastify.environmentConfig.UserFacingUrl}/fundingRequests/${requestId}`,
+              },
+            },
+          };
+        if (!fastify.sqsClient) {
+          fastify.sqsClient = new SQSClient({
+            region: genericConfig.AwsRegion,
+          });
+        }
+        await fastify.sqsClient.send(
+          new SendMessageCommand({
+            QueueUrl: fastify.environmentConfig.SqsQueueUrl,
+            MessageBody: JSON.stringify(sqsPayload),
+            MessageGroupId: "fundingRequestNotification",
+          }),
+        );
+      } catch (e) {
+        request.log.error(
+          e,
+          "Could not queue funding request withdrawal email.",
+        );
+      }
+
+      return reply
+        .status(201)
+        .send({ id: requestId, status: FundingRequestStatus.WITHDRAWN });
+    }),
   );
 };
 

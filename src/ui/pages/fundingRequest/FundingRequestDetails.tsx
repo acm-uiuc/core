@@ -27,7 +27,9 @@ import {
   formatCentsAsUsd,
   formatFundingRequestStatus,
   isEditableFundingRequestStatus,
+  isWithdrawableFundingRequestStatus,
 } from "@common/types/fundingRequest";
+import { WithdrawRequestButton } from "@ui/components/WithdrawRequestButton";
 import { formatSemesterId } from "@common/semesters";
 import {
   getFundingRequestStatusColor,
@@ -87,6 +89,7 @@ interface FundingRequestDetailsProps {
   history: FundingRequestHistoryResponse;
   onEdit?: (payload: FundingRequestEdit) => Promise<unknown>;
   statusUpdate?: React.ReactNode;
+  onWithdraw?: (reason: string) => Promise<void>;
 }
 
 const FundingRequestDetails: React.FC<FundingRequestDetailsProps> = ({
@@ -94,15 +97,24 @@ const FundingRequestDetails: React.FC<FundingRequestDetailsProps> = ({
   history,
   onEdit,
   statusUpdate,
+  onWithdraw,
 }) => (
   <Grid>
     <Grid.Col span={{ base: 12, sm: 8 }}>
       <Stack gap="md">
-        <Group gap="sm" align="center">
-          <Title order={2}>{request.title}</Title>
-          <Badge color={getFundingRequestStatusColor(request.status)}>
-            {formatFundingRequestStatus(request.status)}
-          </Badge>
+        <Group justify="space-between" align="center">
+          <Group gap="sm" align="center">
+            <Title order={2}>{request.title}</Title>
+            <Badge color={getFundingRequestStatusColor(request.status)}>
+              {formatFundingRequestStatus(request.status)}
+            </Badge>
+          </Group>
+          {onWithdraw && isWithdrawableFundingRequestStatus(request.status) && (
+            <WithdrawRequestButton
+              onWithdraw={onWithdraw}
+              requestNoun="funding request"
+            />
+          )}
         </Group>
         {onEdit && isEditableFundingRequestStatus(request.status) ? (
           <>

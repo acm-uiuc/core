@@ -35,7 +35,8 @@ const FundingRequestView: React.FC<{
   history: FundingRequestHistoryResponse;
   onEdit: (payload: FundingRequestEdit) => Promise<void>;
   onUpdateStatus: (payload: StatusUpdatePayload) => Promise<void>;
-}> = ({ request, history, onEdit, onUpdateStatus }) => {
+  onWithdraw: (reason: string) => Promise<void>;
+}> = ({ request, history, onEdit, onUpdateStatus, onWithdraw }) => {
   const [leadOrgs, setLeadOrgs] = useState<string[]>([]);
   const [isTreasurer, setIsTreasurer] = useState(false);
   useEffect(() => {
@@ -58,6 +59,7 @@ const FundingRequestView: React.FC<{
       request={request}
       history={history}
       onEdit={canEdit ? onEdit : undefined}
+      onWithdraw={leadOrgs.includes(request.orgId) ? onWithdraw : undefined}
       statusUpdate={
         isTreasurer ? (
           <FundingRequestStatusUpdate
@@ -162,6 +164,31 @@ export const ViewFundingRequestPage: React.FC = () => {
     await reload(requestId);
   };
 
+  const withdrawFundingRequest = async (reason: string) => {
+    if (!requestId) {
+      return;
+    }
+    try {
+      await api.post(`${baseUrl(requestId)}/withdraw`, { reason });
+    } catch (e) {
+      const message =
+        (isAxiosError(e) && e.response?.data?.message) ||
+        "Please try again or contact support.";
+      notifications.show({
+        title: "Could not withdraw funding request",
+        message,
+        color: "red",
+      });
+      throw e;
+    }
+    notifications.show({
+      title: "Funding request withdrawn",
+      message: "The treasurer has been notified.",
+      color: "green",
+    });
+    await reload(requestId);
+  };
+
   const editFundingRequest = async (payload: FundingRequestEdit) => {
     if (!requestId) {
       return;
@@ -222,6 +249,7 @@ export const ViewFundingRequestPage: React.FC = () => {
             history={state.history}
             onEdit={editFundingRequest}
             onUpdateStatus={updateFundingRequestStatus}
+            onWithdraw={withdrawFundingRequest}
           />
         )}
       </Container>

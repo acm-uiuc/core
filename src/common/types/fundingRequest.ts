@@ -8,6 +8,7 @@ export enum FundingRequestStatus {
   DENIED = "denied",
   PAID = "paid",
   EDITED = "edited",
+  WITHDRAWN = "withdrawn",
 }
 
 export const fundingRequestListQuery = z.object({
@@ -138,7 +139,30 @@ export const allowedFundingRequestStatusTransitions: Record<
   [FundingRequestStatus.DENIED]: [],
   [FundingRequestStatus.PAID]: [],
   [FundingRequestStatus.EDITED]: [],
+  [FundingRequestStatus.WITHDRAWN]: [],
 };
+
+export const withdrawableFundingRequestStatuses = [
+  FundingRequestStatus.SUBMITTED,
+  FundingRequestStatus.NEEDS_UPDATE,
+] as const;
+
+export const isWithdrawableFundingRequestStatus = (
+  status: FundingRequestStatus | undefined,
+): boolean =>
+  !!status &&
+  (withdrawableFundingRequestStatuses as readonly string[]).includes(status);
+
+export const fundingRequestWithdrawSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(1, "Please give a reason for withdrawing")
+    .max(500, "Reason cannot exceed 500 characters"),
+});
+export type FundingRequestWithdraw = z.infer<
+  typeof fundingRequestWithdrawSchema
+>;
 
 export const getNextFundingRequestStatuses = (
   current: FundingRequestStatus,
