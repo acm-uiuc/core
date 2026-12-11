@@ -254,27 +254,72 @@ def cast(root,fp,wallet_path,choice,proving_key=None):
         durable(state_path,{'fingerprint':fp,'choice':choice,'packet':packet},True);return packet
 
 
+def load_intake(root, fp):
+    pub, manifest = load_election(root, fp)
+    _, private, _, state = authority_files(root, manifest, fp)
+    sync_public(pub, manifest, fp, state)
+    return manifest, private, state
+
+
+def acknowledgement(state, envelope):
+    # Recovery requires the exact sealed packet, never a public receipt or nullifier.
+    for entry in state['entries']:
+        if entry['envelope_sha256'] == envelope:
+            return entry['acknowledgement']
+    return None
+
+
+def verify_submission(manifest, private, state, packet, envelope):
+    require(state['phase'] == 'open' and accepting(manifest), 'voting closed or deadline passed')
+    fp = state['fingerprint']
+    inner = loads(sealing.open_packet(
+        private['intake_key'], manifest['authority']['intake_key'], packet, fp,
+    ))
+    exact(inner, ('fingerprint', 'ballot'))
+    require(inner['fingerprint'] == fp, 'wrong inner context')
+    opening = inner['ballot']
+    verify_openings(manifest, [opening])
+    require(receipt(fp, opening['ballot']) == packet['receipt'], 'receipt mismatch')
+    ack_body = {'fingerprint': fp, 'receipt': packet['receipt']}
+    return {
+        'envelope_sha256': envelope,
+        'opening': opening,
+        'acknowledgement': {'body': ack_body, 'signature': sealing.sign(private['signing_key'], ack_body)},
+    }
+
+
+def append_submission(manifest, state, entry, signing_key):
+    """Append a verified submission to the current signed state."""
+    require(
+        state['phase'] == 'open' and state['fingerprint'] == entry['acknowledgement']['body']['fingerprint'],
+        'voting closed or wrong election',
+    )
+    nullifier = entry['opening']['ballot']['nullifier']
+    require(
+        all(e['opening']['ballot']['nullifier'] != nullifier for e in state['entries']),
+        'organization already voted',
+    )
+    require(accepting(manifest), 'submission after deadline')
+    body = body_of(state, STATE_FIELDS)
+    body.update(sequence=state['sequence'] + 1, entries=[*state['entries'], entry])
+    return signed(signing_key, body)
+
+
 def submit(root,fp,packet):
     """Durably accept one packet and return its signed acknowledgement."""
-    pub,m=load_election(root,fp);sealing.check_packet(packet,fp);envelope=digest(packet)
-    folder=child_path(root, 'authority');require(folder.is_dir(),'trusted intake unavailable')
+    sealing.check_packet(packet, fp)
+    envelope = digest(packet)
+    folder = child_path(root, 'authority')
+    require(folder.is_dir(), 'trusted intake unavailable')
     with lock(folder):
-        folder,private,_,state=authority_files(root,m,fp);sync_public(pub,m,fp,state)
-        # Only possession of the exact original sealed packet permits recovery.
-        # Never look up an acknowledgement by public receipt/nullifier/header.
-        for e in state['entries']:
-            if e['envelope_sha256']==envelope:return e['acknowledgement']
-        require(state['phase']=='open' and accepting(m),'voting closed or deadline passed')
-        inner=loads(sealing.open_packet(private['intake_key'],m['authority']['intake_key'],packet,fp))
-        exact(inner,('fingerprint','ballot'));require(inner['fingerprint']==fp,'wrong inner context');opening=inner['ballot']
-        verify_openings(m,[opening]);b=opening['ballot'];require(receipt(fp,b)==packet['receipt'],'receipt mismatch')
-        require(all(e['opening']['ballot']['nullifier']!=b['nullifier'] for e in state['entries']),'organization already voted')
-        require(accepting(m),'submission after deadline')
-        ack_body={'fingerprint':fp,'receipt':packet['receipt']};ack={'body':ack_body,'signature':sealing.sign(private['signing_key'],ack_body)}
-        body=body_of(state,STATE_FIELDS);body.update(sequence=state['sequence']+1,entries=[*state['entries'],{'envelope_sha256':envelope,'opening':opening,'acknowledgement':ack}])
-        commit_state(folder,signed(private['signing_key'],body))
+        manifest, private, state = load_intake(root, fp)
+        ack = acknowledgement(state, envelope)
+        if ack is not None:
+            return ack
+        entry = verify_submission(manifest, private, state, packet, envelope)
+        commit_state(folder, append_submission(manifest, state, entry, private['signing_key']))
         # Deliberately no public write during voting.
-        return ack
+        return entry['acknowledgement']
 
 
 def close(root,fp):

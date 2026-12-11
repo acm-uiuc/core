@@ -2,11 +2,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import Mock, call, patch
 from uuid import uuid4
 
-from authority import Authority, MissingElection
+from authority import Authority, MissingElection, RetryElection
 from core import common, protocol
 from service import DOWNLOAD_LINK_TYPE, authority as service_authority, public_handler
 from store import LocalStore
@@ -106,27 +107,50 @@ class AuthorityTests(unittest.TestCase):
             with self.assertRaises(MissingElection):
                 authority.file(election, "encoding.pk")
             old_board = authority.file(election, "board.json")[2]
+            alternate_wallet = root / "alternate-wallet.json"
+            alternate_wallet.write_bytes(wallet.read_bytes())
             with authority.materialize(authority.require(election), (
                 "public/election.json", "public/capsule.bin", "public/board.json", "parameters/authorization.pk",
             )) as client:
                 reference = protocol.cast(client, fp, wallet, "yes")
+                alternate = protocol.cast(client, fp, alternate_wallet, "no")
 
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                acks = list(executor.map(lambda _: authority.submit(election, reference), range(2)))
-            self.assertEqual(acks[0], acks[1])
+            commit = store.commit
+            same_revision = Barrier(3, timeout=10)
+
+            def contend(election_id, revision, record):
+                if revision == 0:
+                    same_revision.wait()
+                return commit(election_id, revision, record)
+
+            def submit(packet):
+                try:
+                    return authority.submit(election, packet)
+                except ValueError as error:
+                    self.assertEqual(str(error), "organization already voted")
+                    return None
+
+            with patch.object(store, "commit", side_effect=contend), patch.object(
+                protocol, "verify_submission", wraps=protocol.verify_submission
+            ) as verify, ThreadPoolExecutor(max_workers=3) as executor:
+                yes, duplicate, no = executor.map(submit, (reference, reference, alternate))
+            self.assertEqual(verify.call_count, 3)
+            self.assertEqual(yes, duplicate)
+            self.assertNotEqual(yes is None, no is None)
+            accepted, ack, outcome = (reference, yes, "pass") if yes else (alternate, no, "fail")
             self.assertEqual(authority.file(election, "board.json")[2], old_board)
 
             with ThreadPoolExecutor(max_workers=2) as executor:
                 results = list(executor.map(lambda _: authority.close(election), range(2)))
             self.assertEqual(results[0], results[1])
-            self.assertEqual(results[0]["outcome"], "pass")
-            self.assertEqual(authority.submit(election, reference), acks[0])
+            self.assertEqual(results[0]["outcome"], outcome)
+            self.assertEqual(authority.submit(election, accepted), ack)
             public = root / "export"
             public.mkdir()
             for filename in common.FILES:
                 (public / filename).write_bytes(authority.file(election, filename)[2])
             self.assertEqual(len(common.read(public / "board.json")["rows"]), 3)
-            self.assertTrue(protocol.verify(public, fp, receipts=[acks[0]["body"]["receipt"]]))
+            self.assertEqual(protocol.verify(public, fp, receipts=[ack["body"]["receipt"]]), outcome == "pass")
 
     def test_compare_and_swap_rejects_stale_write(self):
         with TemporaryDirectory() as temp:
@@ -138,7 +162,7 @@ class AuthorityTests(unittest.TestCase):
             self.assertFalse(store.commit(vote_id, 0, {"phase": "open"}))
             self.assertEqual(store.read(vote_id)["phase"], "closing")
 
-    def test_submit_reuses_the_state_read_for_idempotency(self):
+    def test_submit_reuses_the_verified_ballot_after_a_write_conflict(self):
         with TemporaryDirectory() as temp:
             store = LocalStore(temp)
             authority = Authority(store)
@@ -155,11 +179,45 @@ class AuthorityTests(unittest.TestCase):
                 "phase": "open", "deadline": None, "fingerprint": fingerprint,
                 "files": files, "outcome": None,
             })
-            with patch.object(store, "get", wraps=store.get) as get, patch.object(
-                protocol, "submit", return_value={"receipt": "accepted"}
+            ack = {"receipt": "accepted"}
+            with (
+                patch.object(store, "get", wraps=store.get) as get,
+                patch.object(store, "commit", side_effect=[False, True]) as commit,
+                patch.object(protocol, "load_intake", return_value=({}, {"signing_key": "fixture"}, {})),
+                patch.object(protocol, "verify_submission", return_value={"acknowledgement": ack}) as verify,
+                patch.object(protocol, "append_submission", return_value={}) as append,
+                patch("authority.time.sleep"),
             ):
-                self.assertEqual(authority.submit(election, {"fingerprint": fingerprint}), {"receipt": "accepted"})
-            self.assertEqual(get.call_args_list.count(call(files["authority/state.json"])), 1)
+                self.assertEqual(authority.submit(election, {"fingerprint": fingerprint}), ack)
+            self.assertEqual(verify.call_count, 1)
+            self.assertEqual(append.call_count, 2)
+            self.assertEqual(commit.call_count, 2)
+            self.assertEqual(get.call_count, len(files))
+
+    def test_submit_does_not_attempt_another_write_after_the_retry_budget(self):
+        fingerprint = "a" * 64
+        record = {
+            "phase": "open", "deadline": None, "fingerprint": fingerprint, "revision": 0,
+            "files": {"authority/state.json": "original-state"},
+        }
+        store = Mock()
+        store.read.return_value = record
+        store.get.return_value = b'{"entries":[]}'
+        store.commit.return_value = False
+        authority = Authority(store)
+        with (
+            patch.object(authority, "materialize", return_value=nullcontext(Path("unused"))),
+            patch.object(protocol, "load_intake", return_value=({}, {"signing_key": "fixture"}, {})),
+            patch.object(protocol, "verify_submission", return_value={}) as verify,
+            patch.object(protocol, "append_submission", return_value={}),
+            patch("authority.time.monotonic", side_effect=[0, 0, 0, 13, 13]),
+            patch("authority.time.sleep"),
+            self.assertRaises(RetryElection),
+        ):
+            authority.submit(str(uuid4()), {"fingerprint": fingerprint})
+        self.assertEqual(verify.call_count, 1)
+        self.assertEqual(store.commit.call_count, 1)
+        self.assertEqual(store.put.call_count, 1)
 
     def test_close_records_when_voting_stops_and_keeps_that_time_on_retry(self):
         cases = [

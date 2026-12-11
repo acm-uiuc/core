@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+import random
 import re
 import tempfile
 import time
@@ -18,7 +19,20 @@ FILES = {
 STATIC = tuple(path for name, path in FILES.items() if name != "result.json") + (
     "parameters/encoding.pk", "authority/secrets.json", "authority/state.json",
 )
+INTAKE_FILES = (
+    "public/election.json", "public/capsule.bin", "public/board.json",
+    "authority/secrets.json", "authority/state.json",
+)
 IDENTIFIER = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+SUBMISSION_RETRY_SECONDS = 12
+
+
+def _require_open(record):
+    deadline = record["deadline"]
+    common.require(
+        record["phase"] == "open" and (deadline is None or time.time() < deadline),
+        "voting closed or deadline passed",
+    )
 
 
 class MissingElection(ValueError):
@@ -125,38 +139,67 @@ class Authority:
             return result["fingerprint"], self.save(election, root, STATIC)
 
     def submit(self, election, packet):
+        record = self.require(election)
+        common.require(record["phase"] != "expired", "voting never opened")
+        fp = record["fingerprint"]
+        common.require(
+            isinstance(packet, dict) and packet.get("fingerprint") == fp,
+            "wrong election fingerprint",
+        )
         envelope = common.digest(packet)
-        for _ in range(12):
+        state_key = record["files"]["authority/state.json"]
+        state_bytes = self.store.get(state_key)
+        ack = protocol.acknowledgement(common.loads(state_bytes), envelope)
+        if ack is not None:
+            return ack
+        _require_open(record)
+
+        with self.materialize(record, INTAKE_FILES, loaded={state_key: state_bytes}) as root:
+            manifest, private, state = protocol.load_intake(root, fp)
+            entry = protocol.verify_submission(manifest, private, state, packet, envelope)
+            signing_key = private["signing_key"]
+            del private
+
+        # Proof verification is independent of the accepted ballot sequence.
+        # Re-read the head after verification and retry only the signed append.
+        retry_until = time.monotonic() + SUBMISSION_RETRY_SECONDS
+        backoff = 0.02
+        while True:
             record = self.require(election)
-            common.require(record["phase"] != "expired", "voting never opened")
-            fp = record["fingerprint"]
-            common.require(isinstance(packet, dict) and packet.get("fingerprint") == fp, "wrong election fingerprint")
-            state_key = record["files"]["authority/state.json"]
-            state_bytes = self.store.get(state_key)
-            state = common.loads(state_bytes)
-            for entry in state["entries"]:
-                if entry["envelope_sha256"] == envelope:
-                    return entry["acknowledgement"]
+            common.require(record["fingerprint"] == fp, "wrong election fingerprint")
+            latest_key = record["files"]["authority/state.json"]
+            state_changed = latest_key != state_key
+            if state_changed:
+                state = common.loads(self.store.get(latest_key))
+                ack = protocol.acknowledgement(state, envelope)
+                if ack is not None:
+                    return ack
+            _require_open(record)
+            if time.monotonic() >= retry_until:
+                raise RetryElection("could not save vote; retry the same sealed packet")
+            if state_changed:
+                protocol.check_state(manifest, state, fp)
+                state_key = latest_key
             deadline = record["deadline"]
-            common.require(record["phase"] == "open" and (deadline is None or time.time() < deadline), "voting closed or deadline passed")
-            with self.materialize(record, (
-                "public/election.json", "public/capsule.bin", "public/board.json",
-                "authority/secrets.json", "authority/state.json",
-            ), loaded={state_key: state_bytes}) as root:
-                ack = protocol.submit(root, fp, packet)
-                changed = self.save(election, root, ("authority/state.json",))
-            if deadline is not None and time.time() >= deadline:
-                # An identical concurrent retry can have won before the cutoff.
-                latest = self.require(election)
-                stored = common.loads(self.store.get(latest["files"]["authority/state.json"]))
-                for entry in stored["entries"]:
-                    if entry["envelope_sha256"] == envelope:
-                        return entry["acknowledgement"]
-                raise ValueError("voting closed or deadline passed")
-            updated = {**record, "files": {**record["files"], **changed}}
+            candidate = protocol.append_submission(manifest, state, entry, signing_key)
+            candidate_key = self.store.put(
+                election, "authority/state.json", common.canonical(candidate),
+            )
+            if (deadline is not None and time.time() >= deadline) or time.monotonic() >= retry_until:
+                # An identical concurrent request may already have saved this ballot.
+                continue
+            updated = {
+                **record,
+                "files": {**record["files"], "authority/state.json": candidate_key},
+            }
             if self.store.commit(election, record["revision"], updated):
-                return ack
-        raise RetryElection("could not save vote; retry the same sealed packet")
+                return entry["acknowledgement"]
+
+            delay = random.uniform(backoff / 2, backoff)
+            if deadline is not None:
+                delay = min(delay, max(0, deadline - time.time()))
+            time.sleep(max(0, min(delay, retry_until - time.monotonic())))
+            backoff = min(backoff * 2, 0.4)
 
     def close(self, election):
         for _ in range(12):
