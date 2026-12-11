@@ -89,11 +89,13 @@ module "archival" {
   ProjectId        = var.ProjectId
   RunEnvironment   = local.deployment_env
   LogRetentionDays = var.LogRetentionDays
-  MonitorTables    = ["${var.ProjectId}-audit-log", "${var.ProjectId}-events", "${var.ProjectId}-room-requests"]
+  MonitorTables    = ["${var.ProjectId}-audit-log", "${var.ProjectId}-events", "${var.ProjectId}-room-requests", "${var.ProjectId}-funding-requests", "${var.ProjectId}-funding-requests-status"]
   BucketPrefix     = local.primary_bucket_prefix
   TableDeletionDays = tomap({
     "${var.ProjectId}-audit-log" : 15,
     "${var.ProjectId}-room-requests" : 15
+    "${var.ProjectId}-funding-requests" : 15
+    "${var.ProjectId}-funding-requests-status" : 15
     "${var.ProjectId}-events" : 15
     // We delete pretty quickly in QA
   })

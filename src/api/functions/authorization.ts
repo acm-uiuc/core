@@ -177,3 +177,22 @@ export async function authorizeByOrgRoleOrSchema(
     throw originalError;
   }
 }
+
+export async function assertLeadsOrg({
+  username,
+  orgId,
+  dynamoClient,
+  logger,
+  message,
+}: {
+  username: string;
+  orgId: string;
+  dynamoClient: DynamoDBClient;
+  logger: ValidLoggers;
+  message: string;
+}): Promise<void> {
+  const orgRoles = await getUserOrgRoles({ username, dynamoClient, logger });
+  if (!orgRoles.some((x) => x.org === orgId && x.role === "LEAD")) {
+    throw new UnauthorizedError({ message });
+  }
+}

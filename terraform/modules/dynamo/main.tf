@@ -207,16 +207,6 @@ resource "aws_dynamodb_table" "funding_requests_status" {
     name = "createdAt#status"
     type = "S"
   }
-  attribute {
-    name = "semesterId"
-    type = "S"
-  }
-  global_secondary_index {
-    name            = "SemesterId"
-    hash_key        = "semesterId"
-    range_key       = "requestId"
-    projection_type = "ALL"
-  }
   ttl {
     attribute_name = "expiresAt"
     enabled        = true
