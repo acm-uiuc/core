@@ -27,8 +27,10 @@ and `FUNDING_VOTE_CORE_TABLE` to the test DynamoDB table. Run the Core UI
 with the local API configuration for this setup.
 
 `yarn workspace infra-core-ui run dev:aws` shows Funding Votes in the local UI
-and loads elections from the AWS QA API. Running an election through that UI
-requires the voting service to be deployed to QA and the applicable Core roles.
+and loads elections from the AWS QA API. If the voting engine is missing, this
+command builds it using the local Rust toolchain. Running an election through
+that UI requires the voting service to be deployed to QA and the applicable Core
+roles.
 
 ## QA
 

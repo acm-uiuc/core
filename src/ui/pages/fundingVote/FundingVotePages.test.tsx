@@ -130,7 +130,9 @@ describe("Funding vote list", () => {
     renderAt("/fundingVote");
     const row = (await screen.findByText(vote.title)).closest("tr")!;
     expect(screen.getByText("Vote Title")).toBeInTheDocument();
-    expect(within(row).getByText("Not voted yet")).toBeInTheDocument();
+    expect(
+      within(row).getByText("Missing receipt on this device"),
+    ).toBeInTheDocument();
     await user.click(within(row).getByRole("button", { name: "Vote" }));
     expect(
       await screen.findByRole("button", { name: "Yes" }),
@@ -138,6 +140,17 @@ describe("Funding vote list", () => {
     expect(core.get).toHaveBeenCalledWith(base);
     expect(screen.getByText(vote.description!)).toBeInTheDocument();
     expect(core.get).toHaveBeenCalledWith(apiPath);
+  });
+
+  it("shows that a tallied vote has no receipt saved on this device", async () => {
+    core.get.mockResolvedValue({
+      data: [{ ...vote, stage: "tallied", outcome: "pass" }],
+    });
+    renderAt("/fundingVote");
+
+    const row = within((await screen.findByText(vote.title)).closest("tr")!);
+    expect(row.getByText("Missing receipt on this device")).toBeVisible();
+    expect(row.getByRole("button", { name: "See result" })).toBeEnabled();
   });
 
   it.each([
@@ -168,7 +181,9 @@ describe("Funding vote list", () => {
       expect(failedRow.getAllByRole("button")).toEqual([
         failedRow.getByRole("button", { name: "View" }),
       ]);
-      expect(failedRow.queryByText("Didn't vote")).toBeNull();
+      expect(
+        failedRow.queryByText("Missing receipt on this device"),
+      ).toBeNull();
       expect(failedRow.queryByText("When ended by an admin")).toBeNull();
     },
   );

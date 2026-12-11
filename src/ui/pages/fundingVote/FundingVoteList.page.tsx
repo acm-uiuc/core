@@ -23,9 +23,8 @@ import {
 
 type VoteState =
   | "voted"
-  | "needs-vote"
+  | "missing-receipt"
   | "pending"
-  | "missed"
   | "not-eligible"
   | "unavailable";
 
@@ -64,7 +63,7 @@ export const FundingVoteListPage: React.FC = () => {
             ) {
               voteState = "pending";
             } else {
-              voteState = vote.stage === "open" ? "needs-vote" : "missed";
+              voteState = "missing-receipt";
             }
           }
           return { vote, voteState };
@@ -117,10 +116,14 @@ export const FundingVoteListPage: React.FC = () => {
                 <Text size="sm">Already voted</Text>
               </Group>
             );
-          case "needs-vote":
+          case "missing-receipt":
             return (
-              <Text size="sm" fw={600} c="blue">
-                Not voted yet
+              <Text
+                size="sm"
+                fw={vote.stage === "open" ? 600 : undefined}
+                c={vote.stage === "open" ? "blue" : "dimmed"}
+              >
+                Missing receipt on this device
               </Text>
             );
           case "pending":
@@ -129,12 +132,6 @@ export const FundingVoteListPage: React.FC = () => {
                 {vote.stage === "expired"
                   ? "Voting expired"
                   : "Voting has not opened"}
-              </Text>
-            );
-          case "missed":
-            return (
-              <Text size="sm" c="dimmed">
-                Didn't vote
               </Text>
             );
           case "unavailable":
@@ -157,7 +154,7 @@ export const FundingVoteListPage: React.FC = () => {
       label: "",
       hideMobileLabel: true,
       render: (row) =>
-        row.voteState === "needs-vote" ? (
+        row.vote.stage === "open" && row.voteState === "missing-receipt" ? (
           <Button
             size="xs"
             onClick={(e) => {
