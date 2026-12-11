@@ -258,9 +258,9 @@ describe("POST /checkout", () => {
     mockCreateCheckoutSessionWithCustomer.mockResolvedValue(
       "https://checkout.stripe.com/test-session",
     );
-    mockCreateCheckoutSession.mockResolvedValue(
-      "https://checkout.stripe.com/test-session",
-    );
+    mockCreateCheckoutSession.mockResolvedValue({
+      url: "https://checkout.stripe.com/test-session",
+    });
   });
 
   test("Returns member price for paid member", async () => {

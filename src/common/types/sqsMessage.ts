@@ -13,7 +13,13 @@ export enum AvailableSQSFunctions {
   SyncCloudflareMember = "syncCloudflareMember",
   HandleStorePurchase = "handleStorePurchase",
   StripeLinkSubscriberCallback = "stripeLinkSubscriberCallback",
+  DispenseVendingItem = "dispenseVendingItem",
 }
+
+export const vendingDispensePayloadSchema = z.object({
+  vendId: z.uuid(),
+  slotId: z.string().min(1).max(500),
+});
 
 export const stripeLinkCallbackEventTypes = [
   "payment.succeeded",
@@ -145,6 +151,10 @@ export const sqsPayloadSchemas = {
       payerEmail: z.string().nullable().optional(),
       occurredAt: z.iso.datetime(),
     }),
+  ),
+  [AvailableSQSFunctions.DispenseVendingItem]: createSQSSchema(
+    AvailableSQSFunctions.DispenseVendingItem,
+    vendingDispensePayloadSchema,
   ),
 } as const;
 
