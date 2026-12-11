@@ -258,7 +258,7 @@ const notificationRecipients: NotificationRecipientsType = {
   dev: {
     OfficerBoard: "infrasharedservices-l@acm.illinois.edu",
     InfraChairs: "infrasharedservices-l@acm.illinois.edu",
-    Treasurer: "ashleyl7@illinois.edu", // TEMP: QA testing, revert before merge
+    Treasurer: "infrasharedservices-l@acm.illinois.edu",
   },
   prod: {
     OfficerBoard: "officers@acm.illinois.edu",
