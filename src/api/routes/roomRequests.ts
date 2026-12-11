@@ -54,7 +54,7 @@ import { createPresignedGet, createPresignedPut } from "api/functions/s3.js";
 import { HeadObjectCommand, NotFound, S3Client } from "@aws-sdk/client-s3";
 import { assertAuthenticated } from "api/authenticated.js";
 import { Organizations } from "@acm-uiuc/js-shared";
-import { getUserOrgRoles } from "api/functions/organizations.js";
+import { assertLeadsOrg } from "api/functions/authorization.js";
 
 async function assertCanManageRoomRequest({
   fastify,
@@ -71,20 +71,14 @@ async function assertCanManageRoomRequest({
   if (!request.username) {
     throw new UnauthorizedError({ message: "User is not authenticated." });
   }
-  const userOrgRoles = await getUserOrgRoles({
+  await assertLeadsOrg({
     username: request.username,
+    orgId: host,
     dynamoClient: fastify.dynamoClient,
     logger: request.log,
+    message:
+      "User is not authorized to manage room requests for this organization.",
   });
-  const leadRoles = userOrgRoles
-    .filter((x) => x.role === "LEAD")
-    .map((x) => x.org);
-  if (!leadRoles.includes(host as (typeof leadRoles)[number])) {
-    throw new UnauthorizedError({
-      message:
-        "User is not authorized to manage room requests for this organization.",
-    });
-  }
 }
 
 async function verifyRoomRequestAccess(
