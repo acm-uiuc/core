@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Alert, Anchor, Container, Loader } from "@mantine/core";
 import { IconAlertCircle, IconArrowLeft } from "@tabler/icons-react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useLocation, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
 import { AuthGuard } from "@ui/components/AuthGuard";
 import { AppRoles } from "@common/roles";
@@ -24,6 +24,8 @@ type LoadState =
 
 export const ViewFundingRequestPage: React.FC = () => {
   const { requestId } = useParams<{ requestId: string }>();
+  const justCreated = !!(useLocation().state as { justCreated?: boolean })
+    ?.justCreated;
   const api = useApi("core");
   const [state, setState] = useState<LoadState>({ kind: "loading" });
 
@@ -34,10 +36,21 @@ export const ViewFundingRequestPage: React.FC = () => {
     let cancelled = false;
     setState({ kind: "loading" });
     const base = `/api/v1/fundingRequests/${encodeURIComponent(requestId)}`;
-    Promise.all([
-      api.get<FundingRequestDetail>(base),
-      api.get<FundingRequestHistoryResponse>(`${base}/history`),
-    ])
+    const load = () =>
+      Promise.all([
+        api.get<FundingRequestDetail>(base),
+        api.get<FundingRequestHistoryResponse>(`${base}/history`),
+      ]);
+    const isNotFound = (e: unknown) =>
+      isAxiosError(e) && e.response?.status === 404;
+    load()
+      .catch(async (e) => {
+        if (!justCreated || !isNotFound(e)) {
+          throw e;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        return load();
+      })
       .then(([requestResponse, historyResponse]) => {
         if (!cancelled) {
           setState({
@@ -49,18 +62,13 @@ export const ViewFundingRequestPage: React.FC = () => {
       })
       .catch((e) => {
         if (!cancelled) {
-          setState({
-            kind:
-              isAxiosError(e) && e.response?.status === 404
-                ? "notFound"
-                : "error",
-          });
+          setState({ kind: isNotFound(e) ? "notFound" : "error" });
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [requestId]);
+  }, [requestId, justCreated]);
 
   return (
     <AuthGuard
