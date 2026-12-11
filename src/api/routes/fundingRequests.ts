@@ -1,4 +1,4 @@
-import { FastifyInstance, FastifyPluginAsync, FastifyRequest } from "fastify";
+import { FastifyPluginAsync } from "fastify";
 import { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
 import * as z from "zod/v4";
 import rateLimiter from "api/plugins/rateLimiter.js";
@@ -8,7 +8,6 @@ import {
   DatabaseInsertError,
   InternalServerError,
   NotImplementedError,
-  UnauthorizedError,
 } from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import { assertAuthenticated } from "api/authenticated.js";
@@ -17,7 +16,7 @@ import { marshall } from "@aws-sdk/util-dynamodb";
 import { genericConfig, notificationRecipients } from "common/config.js";
 import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
 import { AvailableSQSFunctions, SQSPayload } from "common/types/sqsMessage.js";
-import { OrganizationId, Organizations } from "@acm-uiuc/js-shared";
+import { Organizations } from "@acm-uiuc/js-shared";
 import { buildAuditLogTransactPut } from "api/functions/auditLog.js";
 import { Modules } from "common/modules.js";
 import {
@@ -40,7 +39,7 @@ import {
   getFundingRequestScope,
   listFundingRequests,
 } from "api/functions/fundingRequests.js";
-import { getUserOrgRoles } from "api/functions/organizations.js";
+import { assertLeadsOrg } from "api/functions/authorization.js";
 
 // TODO: the remaining endpoints still use [] (any authenticated user) until
 // they are implemented with their own roles.
@@ -51,34 +50,6 @@ const requestIdParams = z.object({
     example: "6667e095-8b04-4877-b361-f636f459ba42",
   }),
 });
-
-async function assertCanManageFundingRequest({
-  fastify,
-  request,
-  orgId,
-}: {
-  fastify: FastifyInstance;
-  request: FastifyRequest;
-  orgId: OrganizationId;
-}): Promise<void> {
-  if (!request.username) {
-    throw new UnauthorizedError({ message: "User is not authenticated." });
-  }
-  const userOrgRoles = await getUserOrgRoles({
-    username: request.username,
-    dynamoClient: fastify.dynamoClient,
-    logger: request.log,
-  });
-  const leadsOrg = userOrgRoles.some(
-    (x) => x.org === orgId && x.role === "LEAD",
-  );
-  if (!leadsOrg) {
-    throw new UnauthorizedError({
-      message:
-        "User is not authorized to manage funding requests for this organization.",
-    });
-  }
-}
 
 const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
   await fastify.register(rateLimiter, {
@@ -112,7 +83,14 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     assertAuthenticated(async (request, reply) => {
       const { orgId, semesterId, title, description, requestedAmountCents } =
         request.body;
-      await assertCanManageFundingRequest({ fastify, request, orgId });
+      await assertLeadsOrg({
+        username: request.username,
+        orgId,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        message:
+          "User is not authorized to manage funding requests for this organization.",
+      });
 
       const requestId = request.id;
       const createdAt = new Date().toISOString();

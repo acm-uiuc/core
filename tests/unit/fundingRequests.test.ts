@@ -311,7 +311,7 @@ const makeLeadOf = (org: string) => {
 
 const sentItems = () => {
   const calls = ddbMock.commandCalls(TransactWriteItemsCommand);
-  expect(calls.length).toBe(1);
+  expect(calls).toHaveLength(1);
   return calls[0].args[0].input.TransactItems!;
 };
 
@@ -342,7 +342,7 @@ describe("POST /api/v1/fundingRequests", () => {
       .set("authorization", `Bearer ${jwtFor(LEAD)}`)
       .send(fundingBody);
     expect(response.statusCode).toBe(403);
-    expect(ddbMock.commandCalls(TransactWriteItemsCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
   });
 
   test("Rejects a lead creating a request for an org they don't lead", async () => {
@@ -353,7 +353,7 @@ describe("POST /api/v1/fundingRequests", () => {
       .set("authorization", `Bearer ${jwtFor(LEAD)}`)
       .send(fundingBody);
     expect(response.statusCode).toBe(403);
-    expect(ddbMock.commandCalls(TransactWriteItemsCommand).length).toBe(0);
+    expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(0);
   });
 
   test("Rejects a request missing its title", async () => {
@@ -429,7 +429,7 @@ describe("POST /api/v1/fundingRequests", () => {
 
     expect(response.statusCode).toBe(201);
     const items = sentItems();
-    expect(items.length).toBe(3);
+    expect(items).toHaveLength(3);
     expect(items[0].Put!.ConditionExpression).toBe(
       "attribute_not_exists(requestId)",
     );
@@ -501,7 +501,7 @@ describe("POST /api/v1/fundingRequests", () => {
       .send(fundingBody);
 
     expect(response.statusCode).toBe(500);
-    expect(sqsMock.commandCalls(SendMessageCommand).length).toBe(0);
+    expect(sqsMock.commandCalls(SendMessageCommand)).toHaveLength(0);
   });
 
   test("Emails the treasurer about the new request", async () => {
@@ -516,7 +516,7 @@ describe("POST /api/v1/fundingRequests", () => {
 
     expect(response.statusCode).toBe(201);
     const calls = sqsMock.commandCalls(SendMessageCommand);
-    expect(calls.length).toBe(1);
+    expect(calls).toHaveLength(1);
     const sent = calls[0].args[0].input;
     expect(sent.MessageGroupId).toBe("fundingRequestNotification");
     const body = JSON.parse(sent.MessageBody!);
@@ -544,6 +544,6 @@ describe("POST /api/v1/fundingRequests", () => {
       .send(fundingBody);
 
     expect(response.statusCode).toBe(201);
-    expect(ddbMock.commandCalls(TransactWriteItemsCommand).length).toBe(1);
+    expect(ddbMock.commandCalls(TransactWriteItemsCommand)).toHaveLength(1);
   });
 });

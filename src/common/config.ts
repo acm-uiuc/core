@@ -163,7 +163,7 @@ const environmentConfig: EnvironmentConfigType = {
     OrgAdminGithubParentTeam: 14420860,
     GithubIdpSyncEnabled: false,
     AssetsBucketId: `427040638965-infra-core-api-assets-${genericConfig.AwsRegion}`,
-    AssetsBucketPublicUrl: 'core-assets.aws.qa.acmuiuc.org',
+    AssetsBucketPublicUrl: "core-assets.aws.qa.acmuiuc.org",
     ListmonkBaseUrl: "https://listmonk.acm.illinois.edu",
     ListmonkUsername: "coreapiqa",
     PaidMemberListmonkLists: [16],
@@ -209,7 +209,7 @@ const environmentConfig: EnvironmentConfigType = {
     OrgAdminGithubParentTeam: 12025214,
     GithubIdpSyncEnabled: true,
     AssetsBucketId: `298118738376-infra-core-api-assets-${genericConfig.AwsRegion}`,
-    AssetsBucketPublicUrl: 'core-assets.acm.illinois.edu',
+    AssetsBucketPublicUrl: "core-assets.acm.illinois.edu",
     ListmonkBaseUrl: "https://listmonk.acm.illinois.edu",
     ListmonkUsername: "coreapiprod",
     PaidMemberListmonkLists: [4, 17],
@@ -239,7 +239,7 @@ export type SecretConfig = {
 };
 
 const roleArns = {
-  Entra: process.env.EntraRoleArn
+  Entra: process.env.EntraRoleArn,
 };
 
 export const EVENT_CACHED_DURATION = 120;
@@ -258,7 +258,7 @@ const notificationRecipients: NotificationRecipientsType = {
   dev: {
     OfficerBoard: "infrasharedservices-l@acm.illinois.edu",
     InfraChairs: "infrasharedservices-l@acm.illinois.edu",
-    Treasurer: "infrasharedservices-l@acm.illinois.edu",
+    Treasurer: "ashleyl7@illinois.edu", // TEMP: QA testing, revert before merge
   },
   prod: {
     OfficerBoard: "officers@acm.illinois.edu",
