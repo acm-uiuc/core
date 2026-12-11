@@ -86,12 +86,14 @@ interface FundingRequestDetailsProps {
   request: FundingRequestDetail;
   history: FundingRequestHistoryResponse;
   onEdit?: (payload: FundingRequestEdit) => Promise<unknown>;
+  statusUpdate?: React.ReactNode;
 }
 
 const FundingRequestDetails: React.FC<FundingRequestDetailsProps> = ({
   request,
   history,
   onEdit,
+  statusUpdate,
 }) => (
   <Grid>
     <Grid.Col span={{ base: 12, sm: 8 }}>
@@ -155,6 +157,7 @@ const FundingRequestDetails: React.FC<FundingRequestDetailsProps> = ({
             </Paper>
           </>
         )}
+        {statusUpdate}
       </Stack>
     </Grid.Col>
     <Grid.Col span={{ base: 12, sm: 4 }}>

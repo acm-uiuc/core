@@ -4,15 +4,21 @@ import { notifications } from "@mantine/notifications";
 import { IconAlertCircle, IconArrowLeft } from "@tabler/icons-react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
-import { AuthGuard, getCoreOrgRoles } from "@ui/components/AuthGuard";
+import {
+  AuthGuard,
+  getCoreOrgRoles,
+  getUserRoles,
+} from "@ui/components/AuthGuard";
 import { AppRoles } from "@common/roles";
 import { useApi } from "@ui/util/api";
 import {
   FundingRequestDetail,
   FundingRequestEdit,
   FundingRequestHistoryResponse,
+  FundingRequestStatusUpdate as StatusUpdatePayload,
 } from "@common/types/fundingRequest";
 import FundingRequestDetails from "./FundingRequestDetails";
+import FundingRequestStatusUpdate from "./FundingRequestStatusUpdate";
 
 type LoadState =
   | { kind: "loading" }
@@ -28,8 +34,10 @@ const FundingRequestView: React.FC<{
   request: FundingRequestDetail;
   history: FundingRequestHistoryResponse;
   onEdit: (payload: FundingRequestEdit) => Promise<void>;
-}> = ({ request, history, onEdit }) => {
+  onUpdateStatus: (payload: StatusUpdatePayload) => Promise<void>;
+}> = ({ request, history, onEdit, onUpdateStatus }) => {
   const [leadOrgs, setLeadOrgs] = useState<string[]>([]);
+  const [isTreasurer, setIsTreasurer] = useState(false);
   useEffect(() => {
     getCoreOrgRoles()
       .then((orgRoles) =>
@@ -38,12 +46,26 @@ const FundingRequestView: React.FC<{
         ),
       )
       .catch(() => setLeadOrgs([]));
+    getUserRoles("core")
+      .then((roles) =>
+        setIsTreasurer((roles ?? []).includes(AppRoles.FUNDING_REQUEST_ADMIN)),
+      )
+      .catch(() => setIsTreasurer(false));
   }, []);
+  const canEdit = isTreasurer || leadOrgs.includes(request.orgId);
   return (
     <FundingRequestDetails
       request={request}
       history={history}
-      onEdit={leadOrgs.includes(request.orgId) ? onEdit : undefined}
+      onEdit={canEdit ? onEdit : undefined}
+      statusUpdate={
+        isTreasurer ? (
+          <FundingRequestStatusUpdate
+            request={request}
+            onUpdateStatus={onUpdateStatus}
+          />
+        ) : undefined
+      }
     />
   );
 };
@@ -98,6 +120,48 @@ export const ViewFundingRequestPage: React.FC = () => {
     };
   }, [requestId, justCreated]);
 
+  const reload = async (id: string) => {
+    try {
+      const [requestResponse, historyResponse] = await load(id);
+      setState({
+        kind: "loaded",
+        request: requestResponse.data,
+        history: historyResponse.data,
+      });
+    } catch {
+      notifications.show({
+        title: "Could not refresh funding request",
+        message: "Reload the page to see the latest version.",
+        color: "red",
+      });
+    }
+  };
+
+  const updateFundingRequestStatus = async (payload: StatusUpdatePayload) => {
+    if (!requestId) {
+      return;
+    }
+    try {
+      await api.post(`${baseUrl(requestId)}/status`, payload);
+    } catch (e) {
+      const message =
+        (isAxiosError(e) && e.response?.data?.message) ||
+        "Please try again or contact support.";
+      notifications.show({
+        title: "Could not update status",
+        message,
+        color: "red",
+      });
+      throw e;
+    }
+    notifications.show({
+      title: "Status updated",
+      message: "The requester will get an email about this change.",
+      color: "green",
+    });
+    await reload(requestId);
+  };
+
   const editFundingRequest = async (payload: FundingRequestEdit) => {
     if (!requestId) {
       return;
@@ -125,6 +189,7 @@ export const ViewFundingRequestPage: React.FC = () => {
         service: "core",
         validRoles: [
           AppRoles.FUNDING_REQUEST_VIEW_ALL,
+          AppRoles.FUNDING_REQUEST_ADMIN,
           AppRoles.AT_LEAST_ONE_ORG_MANAGER,
         ],
       }}
@@ -156,6 +221,7 @@ export const ViewFundingRequestPage: React.FC = () => {
             request={state.request}
             history={state.history}
             onEdit={editFundingRequest}
+            onUpdateStatus={updateFundingRequestStatus}
           />
         )}
       </Container>

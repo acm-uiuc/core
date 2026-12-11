@@ -37,7 +37,10 @@ export async function getFundingRequestScope({
   dynamoClient: DynamoDBClient;
   logger: FastifyBaseLogger;
 }): Promise<FundingRequestScope> {
-  if (userRoles?.has(AppRoles.FUNDING_REQUEST_VIEW_ALL)) {
+  if (
+    userRoles?.has(AppRoles.FUNDING_REQUEST_VIEW_ALL) ||
+    userRoles?.has(AppRoles.FUNDING_REQUEST_ADMIN)
+  ) {
     return "all";
   }
   const orgRoles = await getUserOrgRoles({ username, dynamoClient, logger });
@@ -345,6 +348,73 @@ export function buildFundingRequestEditItems({
             createdBy: editedBy,
             notes: reason,
             diff: JSON.stringify(diff),
+            expiresAt: existing.expiresAt,
+          },
+          { removeUndefinedValues: true },
+        ),
+      },
+    },
+  ];
+}
+
+export function buildFundingRequestStatusItems({
+  existing,
+  status,
+  notes,
+  approvedAmountCents,
+  updatedBy,
+  now,
+}: {
+  existing: FundingRequestRow;
+  status: FundingRequestStatus;
+  notes: string;
+  approvedAmountCents?: number;
+  updatedBy: string;
+  now: string;
+}): TransactWriteItem[] {
+  const names: Record<string, string> = {
+    "#currentStatus": "currentStatus",
+    "#updatedAt": "updatedAt",
+  };
+  const values: Record<string, unknown> = {
+    ":status": status,
+    ":updatedAt": now,
+    ":readStatus": existing.currentStatus,
+    ":readUpdatedAt": existing.updatedAt,
+  };
+  const setParts = ["#currentStatus = :status", "#updatedAt = :updatedAt"];
+  if (approvedAmountCents !== undefined) {
+    names["#approvedAmountCents"] = "approvedAmountCents";
+    values[":approvedAmountCents"] = approvedAmountCents;
+    setParts.push("#approvedAmountCents = :approvedAmountCents");
+  }
+  return [
+    {
+      Update: {
+        TableName: genericConfig.FundingRequestsTableName,
+        Key: marshall({
+          semesterId: existing.semesterId,
+          "orgId#requestId": existing["orgId#requestId"],
+        }),
+        UpdateExpression: `SET ${setParts.join(", ")}`,
+        ConditionExpression:
+          "attribute_exists(requestId) AND #currentStatus = :readStatus AND #updatedAt = :readUpdatedAt",
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: marshall(values),
+      },
+    },
+    {
+      Put: {
+        TableName: genericConfig.FundingRequestsStatusTableName,
+        Item: marshall(
+          {
+            requestId: existing.requestId,
+            semesterId: existing.semesterId,
+            "createdAt#status": `${now}#${status}`,
+            status,
+            createdBy: updatedBy,
+            notes,
+            amountCents: approvedAmountCents,
             expiresAt: existing.expiresAt,
           },
           { removeUndefinedValues: true },
