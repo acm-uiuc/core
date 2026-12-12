@@ -139,6 +139,5 @@ def main():
 
 if __name__ == "__main__":
     # Keep group and other write bits off directories created by the CLI.
-    inherited_umask = os.umask(0o077)
-    os.umask(inherited_umask | 0o022)
+    os.umask(0o077)
     raise SystemExit(main())
