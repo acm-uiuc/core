@@ -1375,6 +1375,16 @@
     "@fastify/forwarded" "^3.0.0"
     ipaddr.js "^2.1.0"
 
+"@fastify/rate-limit@^11.3.0":
+  version "11.3.0"
+  resolved "https://registry.npmjs.org/@fastify/rate-limit/-/rate-limit-11.3.0.tgz#9e78f30d0146cc2372dfca998ef7edb7f10aca84"
+  integrity sha512-n+gmOdTRReRA+UGI/cPAvG4bW4FCDLofInXNkTX42/rkMPy/8ii8LsLWHUU1KC+jJRdBtOD9Zs+Js8168eS/4A==
+  dependencies:
+    "@lukeed/ms" "^2.0.2"
+    fastify-plugin "^6.0.0"
+    ip-address "^10.2.0"
+    toad-cache "^3.7.0"
+
 "@fastify/swagger@9.9.0":
   version "9.9.0"
   resolved "https://registry.yarnpkg.com/@fastify/swagger/-/swagger-9.9.0.tgz#c8a852d6a8e624ea6c1601817266048c100cac78"
@@ -1672,6 +1682,11 @@
   version "1.1.0"
   resolved "https://registry.yarnpkg.com/@lukeed/csprng/-/csprng-1.1.0.tgz#1e3e4bd05c1cc7a0b2ddbd8a03f39f6e4b5e6cfe"
   integrity sha512-Z7C/xXCiGWsg0KuKsHTKJxbWhpI3Vs5GwLfOean7MGyVFGqdRgBbAjOCh6u4bbjPc/8MJ2pZmK/0DLdCbivLDA==
+
+"@lukeed/ms@^2.0.2":
+  version "2.0.2"
+  resolved "https://registry.npmjs.org/@lukeed/ms/-/ms-2.0.2.tgz#07f09e59a74c52f4d88c6db5c1054e819538e2a8"
+  integrity sha512-9I2Zn6+NJLfaGoz9jN3lpwDgAYvfGeNYdbAIjJOqzs4Tpc+VU3Jqq4IofSUBKajiDS8k9fZIg18/z13mpk1bsA==
 
 "@mantine/core@^9.6.3":
   version "9.6.3"
@@ -6608,7 +6623,7 @@ ioredis@^6.0.0:
     redis-errors "1.2.0"
     standard-as-callback "2.1.0"
 
-ip-address@^10.0.1:
+ip-address@^10.0.1, ip-address@^10.2.0:
   version "10.7.2"
   resolved "https://registry.yarnpkg.com/ip-address/-/ip-address-10.7.2.tgz#5b3b2b7d46c6293861b82dfcd49cc203aa8f2c5c"
   integrity sha512-7H/2gFSIitxc0hG3nOI1glS8QLo/EHBFFLk8vEUjXY/xu0AdL8jZ9U1IzO2PUm0d2D/ofQcAifb0g6OBkt8U7w==

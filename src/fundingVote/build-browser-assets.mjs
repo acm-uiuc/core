@@ -8,6 +8,7 @@ import {
 } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 
 const assets = fileURLToPath(
   new URL("../ui/public/funding-vote/", import.meta.url),
@@ -18,8 +19,7 @@ const source =
     ? join(assets, "voting_engine_v2.wasm")
     : join(build, "wasm32-unknown-unknown/release/voting_engine.wasm");
 const wasm = readFileSync(source);
-const digest = createHash("sha256").update(wasm).digest();
-const name = `voting_engine-${digest.toString("hex")}.wasm`;
+const digest = createHash("sha256").update(wasm).digest("hex");
 
 function publish(destination, bytes) {
   const pending = `${destination}.${process.pid}.tmp`;
@@ -33,14 +33,8 @@ function publish(destination, bytes) {
 
 mkdirSync(assets, { recursive: true });
 mkdirSync(build, { recursive: true });
-publish(join(assets, name), wasm);
-// Pages opened before deployment may still request one of these paths.
+// Previously loaded workers and the browser interoperability test still use these paths.
+publish(join(assets, `voting_engine-${digest}.wasm`), wasm);
 publish(join(assets, "voting_engine.wasm"), wasm);
 publish(join(assets, "voting_engine_v2.wasm"), wasm);
-publish(
-  join(build, "wasm-asset.json"),
-  JSON.stringify({
-    url: `/funding-vote/${name}`,
-    integrity: `sha256-${digest.toString("base64")}`,
-  }),
-);
+publish(join(build, "voting-engine.wasm.gz"), gzipSync(wasm));

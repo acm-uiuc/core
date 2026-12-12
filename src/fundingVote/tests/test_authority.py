@@ -61,14 +61,19 @@ class AuthorityTests(unittest.TestCase):
 
         handler_class = server.call_args.args[1]
         cases = (
-            ("application/json", b'{"outcome":"pass"}', 200),
-            (DOWNLOAD_LINK_TYPE, b'{"url":"https://votes.example.com/file"}', 200),
-            ("application/octet-stream", b"\x00\xff", 200),
-            ("text/html", b"unexpected response content", 500),
-            (None, b"untyped response content", 500),
+            (200, "application/json", {"title": "Test <vote>"}, False,
+             b'{"title":"Test \\u003cvote\\u003e"}'),
+            (200, DOWNLOAD_LINK_TYPE, {"url": "https://votes.example.com/file"}, False,
+             b'{"url":"https://votes.example.com/file"}'),
+            (200, "application/json", b'{ "outcome": "pass" }', True, b'{ "outcome": "pass" }'),
+            (200, "application/octet-stream", b"\x00\xff", True, b"\x00\xff"),
+            (200, "text/html", b"unexpected response content", False, None),
+            (409, "application/json", b"malformed JSON", False, None),
+            (200, None, b"untyped response content", False, None),
+            (204, None, b"", False, b""),
         )
-        for content_type, data, status in cases:
-            with self.subTest(content_type=content_type):
+        for status, content_type, body, attachment, expected in cases:
+            with self.subTest(status=status, content_type=content_type, body=body):
                 handler = handler_class.__new__(handler_class)
                 handler.headers = {}
                 handler.send_response = Mock()
@@ -76,16 +81,21 @@ class AuthorityTests(unittest.TestCase):
                 handler.end_headers = Mock()
                 handler.wfile = Mock()
                 headers = {"Content-Type": content_type} if content_type else {}
-                handler.answer(200, headers, data)
-                handler.send_response.assert_called_once_with(status)
+                handler.answer(status, headers, body)
+                handler.send_response.assert_called_once_with(status if expected is not None else 500)
                 handler.send_header.assert_any_call("X-Content-Type-Options", "nosniff")
-                if status == 200:
-                    handler.send_header.assert_any_call("Content-Type", content_type)
-                    handler.wfile.write.assert_called_once_with(data)
+                self.assertEqual(
+                    call("Content-Disposition", "attachment") in handler.send_header.call_args_list,
+                    attachment,
+                )
+                if expected is not None:
+                    if content_type:
+                        handler.send_header.assert_any_call("Content-Type", content_type)
+                    handler.wfile.write.assert_called_once_with(expected)
                 else:
                     handler.send_header.assert_any_call("Content-Type", "application/json")
-                    body = handler.wfile.write.call_args.args[0]
-                    self.assertEqual(common.loads(body), {"error": "unexpected response type"})
+                    data = handler.wfile.write.call_args.args[0]
+                    self.assertEqual(common.loads(data), {"error": "unexpected response type"})
 
     def test_aws_download_signer_uses_the_regional_storage_endpoint(self):
         boto3 = Mock()

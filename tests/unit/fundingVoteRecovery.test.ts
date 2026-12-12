@@ -548,6 +548,50 @@ test.each(["restart", "close"])(
   },
 );
 
+test("shares one Redis budget between simultaneous close and restart requests", async () => {
+  records.delete(voteId);
+  const { isAtLimit: redisRateLimit } = await vi.importActual<
+    typeof import("../../src/api/functions/rateLimit.js")
+  >("../../src/api/functions/rateLimit.js");
+  const jwt = createJwt();
+  vi.setSystemTime(new Date());
+  try {
+    await vi.mocked(isAtLimit).withImplementation(redisRateLimit, async () => {
+      const responses = await Promise.all(
+        Array.from({ length: 22 }, (_, index) =>
+          index % 2 === 0
+            ? restart(jwt)
+            : app.inject({
+                method: "POST",
+                url: `${createUrl}/${voteId}/close`,
+                headers: { authorization: `Bearer ${jwt}` },
+              }),
+        ),
+      );
+      expect(
+        responses.filter(({ statusCode }) => statusCode === 404),
+      ).toHaveLength(20);
+      const limited = responses.filter(({ statusCode }) => statusCode === 429);
+      expect(limited).toHaveLength(2);
+      for (const response of limited) {
+        expect(response.json()).toEqual({
+          error: true,
+          name: "RateLimitExceededError",
+          id: 409,
+          message: "Rate limit exceeded.",
+        });
+        expect(Number(response.headers["retry-after"])).toBeGreaterThan(0);
+        expect(response.headers["x-ratelimit-remaining"]).toBe("0");
+      }
+      expect(
+        database.commandCalls(GetItemCommand, { TableName: tableName }),
+      ).toHaveLength(20);
+    });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 test("restarts expired preparation once, with a new ID and empty registration", async () => {
   vi.stubGlobal("fetch", async () =>
     Response.json({ phase: "expired", fingerprint: null, outcome: null }),

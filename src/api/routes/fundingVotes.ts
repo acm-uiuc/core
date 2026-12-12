@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
+import fastifyRateLimit, {
+  type FastifyRateLimitStore,
+} from "@fastify/rate-limit";
 import type { FastifyPluginAsync } from "fastify";
 import type { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
 import { assertAuthenticated } from "api/authenticated.js";
@@ -19,8 +22,13 @@ import {
   saveFundingVote,
   type StoredFundingVote,
 } from "api/functions/fundingVotes.js";
-import rateLimiter from "api/plugins/rateLimiter.js";
-import { UnauthorizedError } from "common/errors/index.js";
+import { isAtLimit } from "api/functions/rateLimit.js";
+import { getUserIdentifier } from "api/plugins/auth.js";
+import {
+  BaseError,
+  UnauthorizedError,
+  ValidationError,
+} from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import {
   fundingVoteCreate,
@@ -42,16 +50,65 @@ const schema = <T extends object>(roles: AppRoles[], fields: T) =>
 const email = (name: string) =>
   (name.includes("@") ? name : `${name}@illinois.edu`).toLowerCase();
 
+class RateLimitExceededError extends BaseError<"RateLimitExceededError"> {
+  constructor() {
+    super({
+      name: "RateLimitExceededError",
+      id: 409,
+      message: "Rate limit exceeded.",
+      httpStatusCode: 429,
+    });
+  }
+}
+
 const voteRoutes: FastifyPluginAsync = async (fastify) => {
   if (!getVoteAuthority() || !process.env.FUNDING_VOTE_CORE_TABLE) {
     return;
   }
-  await fastify.register(rateLimiter, {
-    limit: 20,
-    duration: 30,
-    rateLimitIdentifier: "fundingVotes",
-  });
   const router = fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>();
+  // Keep the same Redis key and fixed window across every voting route.
+  class VotingRateLimitStore implements FastifyRateLimitStore {
+    incr: FastifyRateLimitStore["incr"] = (
+      userIdentifier,
+      callback,
+      timeWindow,
+      limit,
+    ) => {
+      void isAtLimit({
+        redisClient: fastify.redisClient,
+        rateLimitIdentifier: "fundingVotes",
+        duration: timeWindow / 1000,
+        limit,
+        userIdentifier,
+      }).then(({ limited, resetTime, used }) => {
+        callback(null, {
+          current: limited ? limit + 1 : used,
+          ttl: Math.max(0, resetTime - Math.floor(Date.now() / 1000)) * 1000,
+        });
+      }, callback);
+    };
+
+    child() {
+      return this;
+    }
+  }
+  await router.register(fastifyRateLimit, {
+    global: true,
+    hook: "preHandler",
+    max: 20,
+    timeWindow: 30_000,
+    store: VotingRateLimitStore,
+    keyGenerator(request) {
+      const identifier = getUserIdentifier(request);
+      if (!identifier) {
+        throw new ValidationError({
+          message: "Could not find user identifier.",
+        });
+      }
+      return identifier;
+    },
+    errorResponseBuilder: () => new RateLimitExceededError(),
+  });
   const db = fastify.dynamoClient;
   const voteDb = process.env.FUNDING_VOTE_REGION
     ? new DynamoDBClient({ region: process.env.FUNDING_VOTE_REGION })

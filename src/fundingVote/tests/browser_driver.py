@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from service import endpoint, job
+from service import encode_response, endpoint, job
 
 
 if __name__ == "__main__":
@@ -18,4 +18,4 @@ if __name__ == "__main__":
             request["path"],
             request.get("body", "").encode(),
         )
-        print(json.dumps([status, headers, base64.b64encode(body).decode()]))
+        print(json.dumps([status, headers, base64.b64encode(encode_response(body)).decode()]))

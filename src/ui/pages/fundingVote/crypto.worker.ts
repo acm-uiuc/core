@@ -1,3 +1,6 @@
+// eslint-disable-next-line import/no-unresolved -- Provided by Vite for this worker.
+import compressedEngine from "virtual:funding-vote-engine";
+
 type CryptoExports = {
   memory: WebAssembly.Memory;
   vote_alloc: (size: number) => number;
@@ -5,33 +8,15 @@ type CryptoExports = {
   vote_execute: (pointer: number, size: number) => bigint;
 };
 
-declare const __FUNDING_VOTE_WASM_ASSET__: {
-  url: string;
-  integrity: string;
-} | null;
-
 let engine: Promise<CryptoExports> | undefined;
 let preparedKeyHash: string | undefined;
 
 async function loadEngine() {
-  const asset = __FUNDING_VOTE_WASM_ASSET__;
-  const loadError =
-    "Voting proof engine could not be loaded. Refresh the page and try again.";
-  if (!asset) {
-    throw new Error(loadError);
-  }
-  const response = await fetch(asset.url, {
-    credentials: "omit",
-    mode: "same-origin",
-    redirect: "error",
-    integrity: asset.integrity,
-  }).catch(() => {
-    throw new Error(loadError);
+  const module = await compileEngine().catch(() => {
+    throw new Error(
+      "Voting proof engine could not be loaded. Refresh the page and try again.",
+    );
   });
-  if (!response.ok) {
-    throw new Error(loadError);
-  }
-  const module = await WebAssembly.compile(await response.arrayBuffer());
   const instance = await WebAssembly.instantiate(module, {
     vote: {
       random_bytes: (pointer: number, length: number) => {
@@ -44,6 +29,19 @@ async function loadEngine() {
   });
   const exports = instance.exports as unknown as CryptoExports;
   return exports;
+}
+
+async function compileEngine() {
+  if (!compressedEngine) {
+    throw new Error("Missing browser voting engine.");
+  }
+  const compressed = Uint8Array.from(atob(compressedEngine), (byte) =>
+    byte.charCodeAt(0),
+  );
+  const decoded = new Blob([compressed])
+    .stream()
+    .pipeThrough(new DecompressionStream("gzip"));
+  return WebAssembly.compile(await new Response(decoded).arrayBuffer());
 }
 
 function execute(wasm: CryptoExports, input: unknown) {

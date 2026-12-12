@@ -4,19 +4,34 @@ import "dotenv/config";
 import path from "path";
 import { existsSync, readFileSync } from "node:fs";
 
-const votingEngineManifest = new URL(
-  "../fundingVote/build/browser/wasm-asset.json",
+const votingEngine = new URL(
+  "../fundingVote/build/browser/voting-engine.wasm.gz",
   import.meta.url,
 );
+
+function fundingVoteEngine() {
+  const id = "virtual:funding-vote-engine";
+  return {
+    name: "funding-vote-engine",
+    resolveId(source) {
+      if (source === id) return "\0" + id;
+    },
+    load(source) {
+      if (source !== "\0" + id) return;
+      const compressed = existsSync(votingEngine)
+        ? readFileSync(votingEngine).toString("base64")
+        : null;
+      return `export default ${JSON.stringify(compressed)}`;
+    },
+  };
+}
 
 export default defineConfig({
   define: {
     "process.env": { AWS_REGION: process.env.AWS_REGION },
-    __FUNDING_VOTE_WASM_ASSET__: existsSync(votingEngineManifest)
-      ? readFileSync(votingEngineManifest, "utf8")
-      : "null",
   },
-  plugins: [react()],
+  plugins: [react(), fundingVoteEngine()],
+  worker: { plugins: () => [fundingVoteEngine()] },
   resolve: {
     tsconfigPaths: true,
     preserveSymlinks: true,

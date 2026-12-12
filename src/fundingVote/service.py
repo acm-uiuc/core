@@ -33,7 +33,11 @@ def authority():
 
 
 def respond(code, value, content_type="application/json"):
-    return code, {**RESPONSE_HEADERS, "Content-Type": content_type}, common.canonical(value)
+    return code, {**RESPONSE_HEADERS, "Content-Type": content_type}, value
+
+
+def encode_response(body):
+    return body if isinstance(body, bytes) else common.canonical(body)
 
 
 def checked_url(value, schemes):
@@ -103,6 +107,7 @@ def public_handler(event, _context):
         if event.get("rawQueryString"):
             path += "?" + event["rawQueryString"]
         code, headers, data = endpoint(method, path, body)
+    data = encode_response(data)
     binary = headers.get("Content-Type") == "application/octet-stream"
     return {
         "statusCode": code, "headers": headers, "isBase64Encoded": binary,
@@ -173,11 +178,21 @@ def local_server():
             # Keep ballot requests out of the local HTTP access log.
             pass
 
-        def answer(self, code, headers, data):
+        def answer(self, code, headers, body):
             content_type = headers.get("Content-Type")
-            if data and content_type not in RESPONSE_TYPES:
-                code, headers, data = respond(500, {"error": "unexpected response type"})
+            attachment = (
+                code == 200 and isinstance(body, bytes)
+                and content_type in ("application/json", "application/octet-stream")
+            )
+            if attachment or (content_type is None and body == b""):
+                data = body
+            elif isinstance(body, dict) and content_type in ("application/json", DOWNLOAD_LINK_TYPE):
+                # Keep JSON values intact even if a client interprets the body as HTML.
+                data = common.canonical(body).replace(b"<", b"\\u003c").replace(b">", b"\\u003e")
+            else:
+                code, headers, error = respond(500, {"error": "unexpected response type"})
                 content_type = headers["Content-Type"]
+                data = common.canonical(error)
             self.send_response(code)
             origin = origins.get(self.headers.get("Origin"))
             if origin is not None:
@@ -189,6 +204,8 @@ def local_server():
                 self.send_header(name, value)
             if content_type in RESPONSE_TYPES:
                 self.send_header("Content-Type", content_type)
+            if attachment:
+                self.send_header("Content-Disposition", "attachment")
             location = headers.get("Location")
             if location is not None:
                 self.send_header("Location", checked_url(location, ("https",)).geturl())

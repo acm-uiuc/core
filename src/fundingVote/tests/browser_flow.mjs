@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { registerHooks } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import {
   hasPendingBallot,
   localBallots,
@@ -33,16 +35,19 @@ let lostAcknowledgement;
 let submittedBallots = 0;
 let provingKeyRequests = 0;
 let corruptProvingKey = false;
-let failEngineLoad = false;
-let corruptEngine = false;
-
-const wasm = wasmPath ? await readFile(wasmPath) : null;
-const wasmDigest = wasm && createHash("sha256").update(wasm).digest();
-const wasmAsset = wasmDigest && {
-  url: `/funding-vote/voting_engine-${wasmDigest.toString("hex")}.wasm`,
-  integrity: `sha256-${wasmDigest.toString("base64")}`,
-};
-globalThis.__FUNDING_VOTE_WASM_ASSET__ = wasmAsset;
+if (wasmPath) {
+  const compressed = gzipSync(await readFile(wasmPath)).toString("base64");
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      return nextResolve(
+        specifier === "virtual:funding-vote-engine"
+          ? `data:text/javascript,export default ${JSON.stringify(compressed)}`
+          : specifier,
+        context,
+      );
+    },
+  });
+}
 
 function run(command, args, input, env = process.env) {
   const result = spawnSync(command, args, {
@@ -101,22 +106,6 @@ function lifecycle(command) {
 
 const hostFetch = globalThis.fetch;
 globalThis.fetch = async (address, options = {}) => {
-  if (address === wasmAsset?.url) {
-    assert.equal(options.mode, "same-origin");
-    assert.equal(options.integrity, wasmAsset.integrity);
-    if (failEngineLoad) {
-      failEngineLoad = false;
-      return new Response(null, { status: 503 });
-    }
-    const bytes = corruptEngine ? Buffer.from("invalid Wasm bytes") : wasm;
-    // Exercise fetch's actual integrity check with no server or network access.
-    return hostFetch(
-      `data:application/wasm;base64,${bytes.toString("base64")}`,
-      {
-        integrity: options.integrity,
-      },
-    );
-  }
   const url = new URL(address);
   if (
     url.origin !== simulatedStorage &&
@@ -289,17 +278,18 @@ try {
     new Set(["ciphertext", "iv"]),
   );
   if (wasmPath) {
-    failEngineLoad = true;
-    await assert.rejects(
-      prepareCredential(authorityId, org),
-      /engine could not be loaded/,
-    );
-    corruptEngine = true;
-    await assert.rejects(
-      prepareCredential(authorityId, org),
-      /engine could not be loaded/,
-    );
-    corruptEngine = false;
+    const compileWasm = WebAssembly.compile;
+    try {
+      WebAssembly.compile = async () => {
+        throw new Error("Test engine load failure");
+      };
+      await assert.rejects(
+        prepareCredential(authorityId, org),
+        /engine could not be loaded/,
+      );
+    } finally {
+      WebAssembly.compile = compileWasm;
+    }
   }
   const commitment = await prepareCredential(authorityId, org);
   assert.equal(await prepareCredential(authorityId, org), commitment);
