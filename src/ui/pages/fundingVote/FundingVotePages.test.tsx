@@ -635,9 +635,10 @@ describe("Manage funding votes", () => {
       name: "Description (optional)",
     });
     expect(start).toBeDisabled();
-    await user.type(title, " ");
+    await user.click(title);
+    await user.paste(" ");
     expect(start).toBeDisabled();
-    await user.type(title, vote.title);
+    await user.paste(vote.title);
     expect(start).toBeDisabled();
 
     const select = dialog.getByRole("combobox", {
@@ -649,9 +650,11 @@ describe("Manage funding votes", () => {
       await dialog.findByText(`You can represent: ${represented}`),
     ).toBeVisible();
 
-    await user.type(select, other);
+    await user.click(select);
+    await user.paste(other);
     await user.keyboard("{ArrowDown}{Enter}");
-    await user.type(select, "Tester (");
+    await user.click(select);
+    await user.paste("Tester (");
     await user.keyboard("{ArrowDown}{Enter}");
     await user.click(
       await dialog.findByRole("button", { name: `Remove ${other}` }),
@@ -664,7 +667,8 @@ describe("Manage funding votes", () => {
     ).toBeVisible();
     expect(start).toBeEnabled();
 
-    await user.type(description, vote.description!);
+    await user.click(description);
+    await user.paste(vote.description!);
     await user.click(start);
     expect(core.post).toHaveBeenCalledExactlyOnceWith(base, {
       voteId: expect.any(String),
