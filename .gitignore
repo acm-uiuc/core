@@ -156,3 +156,4 @@ openapitools.json
 /src/fundingVote/**/__pycache__/
 /src/ui/public/funding-vote/voting_engine.wasm
 /src/ui/public/funding-vote/voting_engine_v2.wasm
+/src/ui/public/funding-vote/voting_engine-*.wasm

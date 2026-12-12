@@ -170,9 +170,14 @@ def local_server():
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
+            # Keep ballot requests out of the local HTTP access log.
             pass
 
         def answer(self, code, headers, data):
+            content_type = headers.get("Content-Type")
+            if data and content_type not in RESPONSE_TYPES:
+                code, headers, data = respond(500, {"error": "unexpected response type"})
+                content_type = headers["Content-Type"]
             self.send_response(code)
             origin = origins.get(self.headers.get("Origin"))
             if origin is not None:
@@ -182,7 +187,6 @@ def local_server():
                 self.send_header("Access-Control-Allow-Headers", "Content-Type")
             for name, value in RESPONSE_HEADERS.items():
                 self.send_header(name, value)
-            content_type = headers.get("Content-Type")
             if content_type in RESPONSE_TYPES:
                 self.send_header("Content-Type", content_type)
             location = headers.get("Location")

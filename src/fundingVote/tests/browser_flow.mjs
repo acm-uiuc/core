@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -34,6 +34,15 @@ let submittedBallots = 0;
 let provingKeyRequests = 0;
 let corruptProvingKey = false;
 let failEngineLoad = false;
+let corruptEngine = false;
+
+const wasm = wasmPath ? await readFile(wasmPath) : null;
+const wasmDigest = wasm && createHash("sha256").update(wasm).digest();
+const wasmAsset = wasmDigest && {
+  url: `/funding-vote/voting_engine-${wasmDigest.toString("hex")}.wasm`,
+  integrity: `sha256-${wasmDigest.toString("base64")}`,
+};
+globalThis.__FUNDING_VOTE_WASM_ASSET__ = wasmAsset;
 
 function run(command, args, input, env = process.env) {
   const result = spawnSync(command, args, {
@@ -92,12 +101,21 @@ function lifecycle(command) {
 
 const hostFetch = globalThis.fetch;
 globalThis.fetch = async (address, options = {}) => {
-  if (address === "/funding-vote/voting_engine_v2.wasm") {
+  if (address === wasmAsset?.url) {
+    assert.equal(options.mode, "same-origin");
+    assert.equal(options.integrity, wasmAsset.integrity);
     if (failEngineLoad) {
       failEngineLoad = false;
       return new Response(null, { status: 503 });
     }
-    return new Response(await readFile(wasmPath));
+    const bytes = corruptEngine ? Buffer.from("invalid Wasm bytes") : wasm;
+    // Exercise fetch's actual integrity check with no server or network access.
+    return hostFetch(
+      `data:application/wasm;base64,${bytes.toString("base64")}`,
+      {
+        integrity: options.integrity,
+      },
+    );
   }
   const url = new URL(address);
   if (
@@ -266,23 +284,32 @@ try {
     await prepareCredential(legacyVoteId, legacyOrg),
     legacyCommitment,
   );
-  assert.deepEqual(Object.keys(JSON.parse(stored.get(legacyKey))).sort(), [
-    "ciphertext",
-    "iv",
-  ]);
+  assert.deepEqual(
+    new Set(Object.keys(JSON.parse(stored.get(legacyKey)))),
+    new Set(["ciphertext", "iv"]),
+  );
   if (wasmPath) {
     failEngineLoad = true;
     await assert.rejects(
       prepareCredential(authorityId, org),
       /engine could not be loaded/,
     );
+    corruptEngine = true;
+    await assert.rejects(
+      prepareCredential(authorityId, org),
+      /engine could not be loaded/,
+    );
+    corruptEngine = false;
   }
   const commitment = await prepareCredential(authorityId, org);
   assert.equal(await prepareCredential(authorityId, org), commitment);
   const savedWallet = JSON.parse(
     stored.get(`acm-funding-vote-v5:${authorityId}:credential:${org}`),
   );
-  assert.deepEqual(Object.keys(savedWallet).sort(), ["ciphertext", "iv"]);
+  assert.deepEqual(
+    new Set(Object.keys(savedWallet)),
+    new Set(["ciphertext", "iv"]),
+  );
   assert.equal([...browserKeys.values()][0].extractable, false);
   const binding = "f1".repeat(32);
   const request = {
@@ -359,10 +386,10 @@ try {
   const savedBallot = JSON.parse(
     stored.get(`acm-funding-vote-v5:${authorityId}:packet:${org}`),
   );
-  assert.deepEqual(Object.keys(savedBallot.choice).sort(), [
-    "ciphertext",
-    "iv",
-  ]);
+  assert.deepEqual(
+    new Set(Object.keys(savedBallot.choice)),
+    new Set(["ciphertext", "iv"]),
+  );
   await assert.rejects(submitBallot(vote, org, "no"), /exact ballot/);
 
   lifecycle({ action: "close", id: authorityId });

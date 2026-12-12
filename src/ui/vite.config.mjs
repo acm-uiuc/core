@@ -2,9 +2,20 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import "dotenv/config";
 import path from "path";
+import { existsSync, readFileSync } from "node:fs";
+
+const votingEngineManifest = new URL(
+  "../fundingVote/build/browser/wasm-asset.json",
+  import.meta.url,
+);
 
 export default defineConfig({
-  define: { "process.env": { AWS_REGION: process.env.AWS_REGION } },
+  define: {
+    "process.env": { AWS_REGION: process.env.AWS_REGION },
+    __FUNDING_VOTE_WASM_ASSET__: existsSync(votingEngineManifest)
+      ? readFileSync(votingEngineManifest, "utf8")
+      : "null",
+  },
   plugins: [react()],
   resolve: {
     tsconfigPaths: true,

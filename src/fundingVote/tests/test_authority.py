@@ -9,7 +9,9 @@ from uuid import uuid4
 
 from authority import Authority, MissingElection, RetryElection
 from core import common, protocol
-from service import DOWNLOAD_LINK_TYPE, authority as service_authority, public_handler
+from service import (
+    DOWNLOAD_LINK_TYPE, authority as service_authority, local_server, public_handler,
+)
 from store import LocalStore
 
 
@@ -50,6 +52,40 @@ class AuthorityTests(unittest.TestCase):
             self.assertEqual(common.loads(reply["body"]), {"url": url})
             self.assertEqual(public_handler({**event, "rawQueryString": ""}, None)["statusCode"], 302)
             files.assert_called_with(election, "election.json")
+
+    def test_local_http_handler_only_writes_bodies_with_safe_content_types(self):
+        with patch.dict("os.environ", {"VOTE_LOCAL_CONTROL_TOKEN": "local-test"}), patch(
+            "threading.Thread"
+        ), patch("service.ThreadingHTTPServer") as server:
+            local_server()
+
+        handler_class = server.call_args.args[1]
+        cases = (
+            ("application/json", b'{"outcome":"pass"}', 200),
+            (DOWNLOAD_LINK_TYPE, b'{"url":"https://votes.example.com/file"}', 200),
+            ("application/octet-stream", b"\x00\xff", 200),
+            ("text/html", b"unexpected response content", 500),
+            (None, b"untyped response content", 500),
+        )
+        for content_type, data, status in cases:
+            with self.subTest(content_type=content_type):
+                handler = handler_class.__new__(handler_class)
+                handler.headers = {}
+                handler.send_response = Mock()
+                handler.send_header = Mock()
+                handler.end_headers = Mock()
+                handler.wfile = Mock()
+                headers = {"Content-Type": content_type} if content_type else {}
+                handler.answer(200, headers, data)
+                handler.send_response.assert_called_once_with(status)
+                handler.send_header.assert_any_call("X-Content-Type-Options", "nosniff")
+                if status == 200:
+                    handler.send_header.assert_any_call("Content-Type", content_type)
+                    handler.wfile.write.assert_called_once_with(data)
+                else:
+                    handler.send_header.assert_any_call("Content-Type", "application/json")
+                    body = handler.wfile.write.call_args.args[0]
+                    self.assertEqual(common.loads(body), {"error": "unexpected response type"})
 
     def test_aws_download_signer_uses_the_regional_storage_endpoint(self):
         boto3 = Mock()

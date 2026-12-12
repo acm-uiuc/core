@@ -5,17 +5,31 @@ type CryptoExports = {
   vote_execute: (pointer: number, size: number) => bigint;
 };
 
+declare const __FUNDING_VOTE_WASM_ASSET__: {
+  url: string;
+  integrity: string;
+} | null;
+
 let engine: Promise<CryptoExports> | undefined;
 let preparedKeyHash: string | undefined;
 
 async function loadEngine() {
-  const response = await fetch("/funding-vote/voting_engine_v2.wasm", {
+  const asset = __FUNDING_VOTE_WASM_ASSET__;
+  const loadError =
+    "Voting proof engine could not be loaded. Refresh the page and try again.";
+  if (!asset) {
+    throw new Error(loadError);
+  }
+  const response = await fetch(asset.url, {
     credentials: "omit",
     mode: "same-origin",
     redirect: "error",
+    integrity: asset.integrity,
+  }).catch(() => {
+    throw new Error(loadError);
   });
   if (!response.ok) {
-    throw new Error("Voting proof engine could not be loaded.");
+    throw new Error(loadError);
   }
   const module = await WebAssembly.compile(await response.arrayBuffer());
   const instance = await WebAssembly.instantiate(module, {

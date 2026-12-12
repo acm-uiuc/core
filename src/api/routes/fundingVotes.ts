@@ -193,7 +193,10 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
     assertAuthenticated(async (request, reply) => {
       const { voteId: requestedId, title, rule, deadline } = request.body;
       const voteId = requestedId?.toLowerCase() ?? randomUUID();
-      const organizations = [...request.body.organizations].sort();
+      // Organization order is used for retries and the proposal fingerprint.
+      const organizations = [...request.body.organizations].sort(
+        (first, second) => (first < second ? -1 : Number(first > second)),
+      );
       const description = request.body.description || undefined;
       const alreadyCreated = async (existing?: StoredFundingVote) => {
         if (

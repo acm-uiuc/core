@@ -363,7 +363,7 @@ test("creates only one vote when submission is retried with the same ID", async 
   addVotingLead("S02");
   const input = {
     voteId: "365ad385-6588-44f8-a9b2-45de4dffd582",
-    organizations: ["S01", "S02"],
+    organizations: ["S01", "S02", tester],
     title: "Approve workshop budget",
     description: "Allocate $150 for parts.",
   };
@@ -372,13 +372,14 @@ test("creates only one vote when submission is retried with the same ID", async 
     create({
       ...input,
       voteId: input.voteId.toUpperCase(),
-      organizations: ["S02", "S01"],
+      organizations: [tester, "S02", "S01"],
     }),
   ]);
   expect(responses.map((response) => response.statusCode).sort()).toEqual([
     200, 201,
   ]);
   expect(responses[0].json()).toEqual(responses[1].json());
+  expect(responses[0].json().organizations).toEqual(["S01", "S02", tester]);
   expect((await create({ ...input, organizations: ["S02"] })).statusCode).toBe(
     409,
   );
