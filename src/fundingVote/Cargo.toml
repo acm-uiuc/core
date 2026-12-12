@@ -1,0 +1,41 @@
+[package]
+name = "acm-infra-voting"
+version = "0.5.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "voting-core"
+path = "core/native.rs"
+
+[lib]
+name = "voting_engine"
+path = "core/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = ["parallel"]
+parallel = ["ark-groth16/parallel"]
+
+[dependencies]
+anyhow = "1"
+ark-bls12-381 = "0.5"
+ark-crypto-primitives = { version = "0.5", features = ["sponge", "r1cs"] }
+ark-ec = "0.5"
+ark-ed-on-bls12-381 = { version = "0.5", features = ["r1cs"] }
+ark-ff = "0.5"
+ark-groth16 = { version = "0.5", default-features = false, features = ["std"] }
+ark-r1cs-std = "0.5"
+ark-relations = "0.5"
+ark-serialize = "0.5"
+ark-snark = "0.5"
+hex = "0.4"
+hmac = "0.12"
+subtle = "2.6"
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["custom"] }

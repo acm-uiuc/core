@@ -413,6 +413,7 @@ resource "aws_lambda_layer_version" "api_vendor_layer" {
   region                   = var.region
 }
 
+# Allow slow Entra invitations while staying below CloudFront's 30-second timeout.
 resource "aws_lambda_function" "api_lambda" {
   region           = var.region
   depends_on       = [aws_cloudwatch_log_group.api_logs]
@@ -423,12 +424,12 @@ resource "aws_lambda_function" "api_lambda" {
   handler          = "lambda.handler"
   runtime          = local.node_version
   filename         = data.archive_file.api_lambda_code.output_path
-  timeout          = 15
+  timeout          = 25
   memory_size      = 2048
   source_code_hash = data.archive_file.api_lambda_code.output_sha256
   layers           = [aws_lambda_layer_version.api_vendor_layer.arn]
   environment {
-    variables = {
+    variables = merge({
       "RunEnvironment"                      = var.RunEnvironment
       "AWS_CRT_NODEJS_BINARY_ABSOLUTE_PATH" = "/opt/nodejs/node_modules/aws-crt/dist/bin/linux-${local.lambda_arch}-glibc/aws-crt-nodejs.node"
       ORIGIN_VERIFY_KEY                     = var.CurrentOriginVerifyKey
@@ -436,7 +437,7 @@ resource "aws_lambda_function" "api_lambda" {
       PREVIOUS_ORIGIN_VERIFY_KEY_EXPIRES_AT = var.PreviousOriginVerifyKeyExpiresAt
       EntraRoleArn                          = aws_iam_role.entra_role.arn
       "NODE_OPTIONS"                        = "--enable-source-maps"
-    }
+    }, var.AdditionalApiEnvironment)
   }
 }
 

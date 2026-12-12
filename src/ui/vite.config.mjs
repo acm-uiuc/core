@@ -2,10 +2,41 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import "dotenv/config";
 import path from "path";
+import { existsSync, readFileSync } from "node:fs";
+
+const votingEngine = new URL(
+  "../fundingVote/build/browser/voting-engine.wasm.gz",
+  import.meta.url,
+);
+
+function fundingVoteEngine() {
+  const id = "virtual:funding-vote-engine";
+  const resolvedId = `\0${id}`;
+  return {
+    name: "funding-vote-engine",
+    resolveId(source) {
+      if (source === id) {
+        return resolvedId;
+      }
+    },
+    load(source) {
+      if (source !== resolvedId) {
+        return;
+      }
+      const compressed = existsSync(votingEngine)
+        ? readFileSync(votingEngine).toString("base64")
+        : null;
+      return `export default ${JSON.stringify(compressed)}`;
+    },
+  };
+}
 
 export default defineConfig({
-  define: { "process.env": { AWS_REGION: process.env.AWS_REGION } },
-  plugins: [react()],
+  define: {
+    "process.env": { AWS_REGION: process.env.AWS_REGION },
+  },
+  plugins: [react(), fundingVoteEngine()],
+  worker: { plugins: () => [fundingVoteEngine()] },
   resolve: {
     tsconfigPaths: true,
     preserveSymlinks: true,

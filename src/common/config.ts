@@ -133,7 +133,7 @@ const environmentConfig: EnvironmentConfigType = {
       /^https:\/\/(?:.*\.)?acmuiuc-digital-signage\.pages\.dev$/,
       /^https:\/\/(?:.*\.)?acm-uiuc-rsvp\.pages\.dev$/,
       /^https?:\/\/([a-zA-Z0-9-]+\.)*acmuiuc\.workers\.dev$/,
-      /http:\/\/localhost:\d+$/,
+      /^http:\/\/(?:localhost|127\.0\.0\.1):\d+$/,
     ],
     ConfigurationSecretIds: [genericConfig.ConfigSecretName],
     ConfigurationParameterIds: [
