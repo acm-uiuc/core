@@ -11,13 +11,18 @@ const votingEngine = new URL(
 
 function fundingVoteEngine() {
   const id = "virtual:funding-vote-engine";
+  const resolvedId = `\0${id}`;
   return {
     name: "funding-vote-engine",
     resolveId(source) {
-      if (source === id) return "\0" + id;
+      if (source === id) {
+        return resolvedId;
+      }
     },
     load(source) {
-      if (source !== "\0" + id) return;
+      if (source !== resolvedId) {
+        return;
+      }
       const compressed = existsSync(votingEngine)
         ? readFileSync(votingEngine).toString("base64")
         : null;
