@@ -233,14 +233,18 @@ def commit_state(folder,state):
     durable(child_path(folder, 'state.json'),state,True);durable(child_path(folder, 'checkpoint.json'),state,True)
 
 
-def cache_path(wallet_path,fp):return Path(wallet_path).with_name(Path(wallet_path).name+'.'+fp+'.cast.json')
+def cache_path(wallet_path,fp):
+    wallet = Path(wallet_path)
+    path = child_path(wallet.parent, f"{wallet.name}.{fp}.cast.json")
+    require(not path.is_symlink(), 'symbolic link at wallet cache path')
+    return path
 
 
 def cast(root,fp,wallet_path,choice,proving_key=None):
     codes={'yes':1,'no':2,'abstain':3};require(choice in codes,'invalid choice')
     pub,m=load_election(root,fp);wallet_path=Path(wallet_path)
     with lock(wallet_path.parent):
-        state_path=cache_path(wallet_path,fp)
+        state_path=cache_path(wallet_path,digest(m))
         if state_path.exists():
             state=read(state_path);exact(state,('fingerprint','choice','packet'))
             require(state['fingerprint']==fp and state['choice']==choice,'client already committed an immutable input')

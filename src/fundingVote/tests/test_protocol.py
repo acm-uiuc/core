@@ -16,21 +16,55 @@ CLI = Path(__file__).resolve().parents[1] / 'ni_vote.py'
 
 
 class CLIPathTests(unittest.TestCase):
-    def test_cli_rejects_paths_outside_its_workspace_and_symbolic_links(self):
+    def test_cli_rejects_file_location_arguments(self):
+        fingerprint = ('--fingerprint', '00' * 32)
+        cases = (
+            ('credential', '--organization', 'Org', '--wallet', 'another.json'),
+            ('credential', '--organization', 'Org', '--registration', 'another.json'),
+            ('setup', 'another-election'),
+            ('setup', '--registration', 'another.json'),
+            ('cast', *fingerprint, '--choice', 'yes', '--wallet', 'another.json'),
+            ('cast', *fingerprint, '--choice', 'yes', '--out', 'another.json'),
+            ('cast', *fingerprint, '--choice', 'yes', '--proving-key', 'another.pk'),
+            ('submit', *fingerprint, '--ballot', 'another.json'),
+            ('close', *fingerprint, 'another-election'),
+            ('tally', *fingerprint, 'another-election'),
+            ('verify', *fingerprint, 'another-election'),
+            ('export', *fingerprint, '--out', 'another-export'),
+        )
         with tempfile.TemporaryDirectory() as temp:
-            workspace = Path(temp)
-            nested = workspace / 'nested'
-            nested.mkdir()
-            (workspace / 'alias').symlink_to(nested, target_is_directory=True)
-            for path in (str(workspace / 'packet.json'), 'nested/../packet.json', 'alias/packet.json'):
-                with self.subTest(path=path):
+            for args in cases:
+                with self.subTest(args=args):
                     run = subprocess.run(
-                        [sys.executable, str(CLI), 'cast', '.', '--fingerprint', '00' * 32,
-                         '--wallet', 'wallet.json', '--choice', 'yes', '--out', path],
-                        cwd=workspace, capture_output=True, text=True,
+                        [sys.executable, str(CLI), *args], cwd=temp, capture_output=True, text=True,
                     )
                     self.assertEqual(run.returncode, 2, run.stderr)
-                    self.assertIn('argument --out:', run.stderr)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+
+    def test_cli_rejects_symbolic_links_at_fixed_input_names(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            target = workspace / 'fixture.json'
+            target.write_text('{}')
+            (workspace / 'election.json').symlink_to(target)
+            run = subprocess.run(
+                [sys.executable, str(CLI), 'verify', '.', '--fingerprint', '00' * 32],
+                cwd=workspace, capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertIn('unexpected file type at election.json', run.stderr)
+
+    def test_cli_refuses_to_write_into_a_group_writable_workspace(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            workspace.chmod(0o770)
+            run = subprocess.run(
+                [sys.executable, str(CLI), 'credential', '--organization', 'Org'],
+                cwd=workspace, capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertIn('writable only by its owner', run.stderr)
+            self.assertEqual(list(workspace.iterdir()), [])
 
 
 class ProtocolTests(unittest.TestCase):
@@ -69,10 +103,45 @@ class ProtocolTests(unittest.TestCase):
         receipt=self.packets[0]['receipt'];shutil.rmtree(self.a);shutil.rmtree(self.e/'parameters')
         for x in self.root.glob('wallet*'):x.unlink()
         self.assertTrue(p.verify(self.pub,self.fp,self.snap,[receipt]))
-        (self.pub/'result.json').unlink();self.assertTrue(p.tally(self.pub,self.fp))
-        out=p.export(self.pub,self.root/'export',self.fp);self.assertEqual({x.name for x in out.iterdir()},set(p.FILES))
-        run=subprocess.run([sys.executable,str(CLI),'verify','.','--fingerprint',self.fp,'--receipt',receipt],cwd=out,capture_output=True,text=True)
-        self.assertEqual(run.returncode,0,run.stderr);self.assertEqual(run.stdout.strip(),'Verified: Pass')
+        (self.pub / 'result.json').unlink()
+        self.assertEqual(self.run_cli(self.pub, 'tally', '--fingerprint', self.fp), 'Pass')
+        out = self.pub / 'export'
+        self.run_cli(self.pub, 'export', '--fingerprint', self.fp)
+        self.assertEqual({x.name for x in out.iterdir()}, set(p.FILES))
+        self.assertEqual(
+            self.run_cli(out, 'verify', '.', '--fingerprint', self.fp, '--receipt', receipt),
+            'Verified: Pass',
+        )
+
+    def run_cli(self, workspace, *args):
+        run = subprocess.run(
+            [sys.executable, str(CLI), *args], cwd=workspace, capture_output=True, text=True, umask=0o002,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout.strip()
+
+    def test_fixed_layout_cli_lifecycle(self):
+        workspace = Path(self.temp.name) / 'cli'
+        workspace.mkdir(mode=0o700)
+        self.run_cli(workspace, 'credential', '--organization', 'Synthetic Organization')
+        self.assertEqual((workspace / 'wallet.json').stat().st_mode & 0o777, 0o600)
+        p.write(workspace / 'registrations.json', [p.read(workspace / 'registration.json')])
+        setup = self.run_cli(workspace, 'setup')
+        fingerprint = setup.splitlines()[0].removeprefix('Election fingerprint: ')
+        options = ('--fingerprint', fingerprint)
+
+        self.run_cli(workspace, 'cast', *options, '--choice', 'yes')
+        packet = p.read(workspace / 'packet.json')
+        self.assertEqual(
+            self.run_cli(workspace, 'submit', *options), 'Receipt: ' + packet['receipt'],
+        )
+        self.run_cli(workspace, 'close', *options)
+        self.assertEqual(self.run_cli(workspace, 'tally', *options), 'Pass')
+        self.run_cli(workspace, 'export', *options)
+        self.assertEqual(
+            self.run_cli(workspace / 'export', 'verify', *options, '--receipt', packet['receipt']),
+            'Verified: Pass',
+        )
     def test_uniform_complete_source_free_rows(self):
         board=self.board();self.assertEqual(len(board['rows']),3)
         self.assertEqual([r['slot'] for r in board['rows']],[0,1,2])
@@ -103,13 +172,18 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(set(closed_ack),{'body','signature'})
         self.assertEqual(closed_ack['body'],{'fingerprint':self.fp,'receipt':packet['receipt']})
         sealing.verify(self.manifest()['authority']['signing_key'],closed_ack['body'],closed_ack['signature'])
-        cast=subprocess.run([sys.executable,str(CLI),'cast','election','--fingerprint',self.fp,
-                             '--wallet','wallet0','--choice','yes','--out','packet.json'],cwd=self.root,capture_output=True,text=True)
-        self.assertEqual(cast.returncode,0,cast.stderr)
+        legacy_wallet = self.root / 'wallet0'
+        wallet = self.root / 'wallet.json'
+        legacy_cache = self.root / f'wallet0.{self.fp}.cast.json'
+        cache = self.root / f'wallet.json.{self.fp}.cast.json'
+        legacy_wallet.rename(wallet)
+        legacy_cache.rename(cache)
+        self.run_cli(self.root, 'cast', '--fingerprint', self.fp, '--choice', 'yes')
         self.assertEqual(p.read(self.root/'packet.json'),packet)
         self.assertEqual((self.root/'packet.json').stat().st_mode & 0o777,0o600)
-        run=subprocess.run([sys.executable,str(CLI),'submit','election','--fingerprint',self.fp,'--ballot','packet.json'],cwd=self.root,capture_output=True,text=True)
-        self.assertEqual(run.returncode,0,run.stderr);self.assertEqual(run.stdout.strip(),'Receipt: '+packet['receipt'])
+        self.assertEqual(
+            self.run_cli(self.root, 'submit', '--fingerprint', self.fp), 'Receipt: ' + packet['receipt'],
+        )
         self.clone(self.open_copy);ack=p.submit(self.e,self.fp,packet);saved=(self.a/'state.json').read_bytes()
         self.assertEqual(ack,closed_ack)
         self.assertEqual(p.submit(self.e,self.fp,packet),ack);self.assertEqual(saved,(self.a/'state.json').read_bytes())

@@ -63,11 +63,29 @@ and run:
 
     python /path/to/core/src/fundingVote/ni_vote.py verify . --fingerprint SAVED_FINGERPRINT
 
-You can also pass `--receipt YOUR_RECEIPT`. Run the CLI from a dedicated working
-directory containing your inputs and outputs. File arguments are relative to that
-directory. Use regular files and directories in place of symbolic links. The
-four-file download can also be reassembled by downloading each file served by
-the authority.
+You can also pass `--receipt YOUR_RECEIPT`. The four-file download can be
+reassembled by downloading each file served by the authority.
+
+### Standalone CLI workspace
+
+Run each operator or voter workflow in its own working directory. For commands
+that write files, use a directory you own with group and other write permissions
+disabled. The command determines the file locations inside that directory.
+
+| Command | Files in the working directory |
+| --- | --- |
+| `credential` | Creates `wallet.json` and `registration.json`. Keep the wallet private. |
+| `setup` | Reads `registrations.json`, an array of registration records, and creates `election/`. |
+| `cast` | Reads `wallet.json`, the public records in `election/public/`, and `election/parameters/authorization.pk`. Creates `packet.json`. |
+| `submit` | Reads `packet.json` and submits it to `election/`. |
+| `close`, `tally`, `export` | Use `election/`. Export creates `export/`. Tally and export also accept a public bundle as the working directory. |
+| `verify .` | Verifies the public bundle in the working directory. |
+
+For an in-progress vote created with the old CLI, keep the original sealed
+packet for resubmission. If you need to rename an existing wallet to
+`wallet.json`, also rename its matching `OLD_WALLET.FINGERPRINT.cast.json` cache
+to `wallet.json.FINGERPRINT.cast.json` in the same directory. This preserves the
+immutable vote and makes retries use the original sealed packet.
 
 Wallets and live data are excluded from source. The public bundle is distinct from
 the private authority object store and the authenticated Core registration table.
