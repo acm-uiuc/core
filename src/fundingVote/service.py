@@ -1,7 +1,6 @@
 """DynamoDB/S3-backed ballot ingress and private SQS lifecycle worker."""
 import base64
 from functools import lru_cache
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from urllib.parse import parse_qs, urlsplit
@@ -146,14 +145,60 @@ def worker_handler(event, _context):
     return {}
 
 
+def local_response(start_response, result, origin):
+    from http import HTTPStatus
+    from io import BytesIO
+    from wsgiref.util import FileWrapper
+
+    code, supplied, body = result
+    content_type = supplied.get("Content-Type")
+    headers = dict(RESPONSE_HEADERS)
+    if code == 200 and isinstance(body, bytes) and content_type in (
+        "application/json", "application/octet-stream",
+    ):
+        headers["Content-Disposition"] = "attachment"
+        size = len(body)
+        payload = FileWrapper(BytesIO(body))
+    elif content_type is None and body == b"":
+        size = 0
+        payload = (b"",)
+    else:
+        if not isinstance(body, dict) or content_type not in ("application/json", DOWNLOAD_LINK_TYPE):
+            code = 500
+            content_type = "application/json"
+            body = {"error": "unexpected response type"}
+        # JSON values round-trip unchanged while the wire body cannot contain HTML tags.
+        data = common.canonical(body).replace(b"<", b"\\u003c").replace(b">", b"\\u003e")
+        size = len(data)
+        payload = (data,)
+
+    if content_type is not None:
+        headers["Content-Type"] = content_type
+    location = supplied.get("Location")
+    if code == 302 and location is not None:
+        headers["Location"] = checked_url(location, ("https",)).geturl()
+    if origin is not None:
+        headers.update({
+            "Access-Control-Allow-Origin": origin,
+            "Vary": "Origin",
+            "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+            "Access-Control-Allow-Headers": "Content-Type",
+        })
+    headers["Content-Length"] = str(size)
+    start_response(f"{code} {HTTPStatus(code).phrase}", list(headers.items()))
+    return payload
+
+
 def local_server():
     from concurrent.futures import ThreadPoolExecutor
+    from hmac import compare_digest
+    from socketserver import ThreadingMixIn
+    from sys import stderr
     from threading import Thread
     from time import sleep, time
-    from hmac import compare_digest
-    from sys import stderr
+    from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
-    token = os.environ["VOTE_LOCAL_CONTROL_TOKEN"]
+    token = os.environ["VOTE_LOCAL_CONTROL_TOKEN"].encode()
     origins = configured_origins(os.getenv(
         "VOTE_LOCAL_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ))
@@ -171,80 +216,61 @@ def local_server():
                 run_job({"action": "close", "id": identifier})
             sleep(2)
 
-    Thread(target=scheduled, daemon=True).start()
+    class LocalServer(ThreadingMixIn, WSGIServer):
+        daemon_threads = True
 
-    class Handler(BaseHTTPRequestHandler):
+    class LocalRequestHandler(WSGIRequestHandler):
         def log_message(self, *_args):
             # Keep ballot requests out of the local HTTP access log.
             pass
 
-        def answer(self, code, headers, body):
-            content_type = headers.get("Content-Type")
-            attachment = (
-                code == 200 and isinstance(body, bytes)
-                and content_type in ("application/json", "application/octet-stream")
-            )
-            if attachment or (content_type is None and body == b""):
-                data = body
-            elif isinstance(body, dict) and content_type in ("application/json", DOWNLOAD_LINK_TYPE):
-                # Keep JSON values intact even if a client interprets the body as HTML.
-                data = common.canonical(body).replace(b"<", b"\\u003c").replace(b">", b"\\u003e")
-            else:
-                code, headers, error = respond(500, {"error": "unexpected response type"})
-                content_type = headers["Content-Type"]
-                data = common.canonical(error)
-            self.send_response(code)
-            origin = origins.get(self.headers.get("Origin"))
-            if origin is not None:
-                self.send_header("Access-Control-Allow-Origin", origin)
-                self.send_header("Vary", "Origin")
-                self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "Content-Type")
-            for name, value in RESPONSE_HEADERS.items():
-                self.send_header(name, value)
-            if content_type in RESPONSE_TYPES:
-                self.send_header("Content-Type", content_type)
-            if attachment:
-                self.send_header("Content-Disposition", "attachment")
-            location = headers.get("Location")
-            if location is not None:
-                self.send_header("Location", checked_url(location, ("https",)).geturl())
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            self.wfile.write(data)
+        def get_environ(self):
+            environ = super().get_environ()
+            # Keep the raw request target for the same routing as the Lambda.
+            environ["funding_vote.request_target"] = self.path
+            environ["CONTENT_LENGTH"] = self.headers.get("Content-Length", "0")
+            return environ
 
-        def do_OPTIONS(self):
-            self.answer(204, {}, b"")
+    def dispatch_request(environ):
+        method = environ["REQUEST_METHOD"]
+        target = environ["funding_vote.request_target"]
+        if method == "OPTIONS":
+            return 204, {}, b""
+        if method == "GET":
+            return endpoint(method, target)
+        if method != "POST":
+            return respond(501, {"error": "unsupported method"})
 
-        def do_GET(self):
-            self.answer(*endpoint("GET", self.path))
-
-        def do_POST(self):
+        try:
+            length = int(environ["CONTENT_LENGTH"])
+        except ValueError:
+            return respond(400, {"error": "invalid content length"})
+        if not 0 <= length <= MAX_REQUEST:
+            return respond(413, {"error": "body is too large"})
+        body = environ["wsgi.input"].read(length)
+        if target == "/internal/jobs":
+            provided = environ.get("HTTP_X_VOTE_CONTROL", "").encode()
+            if not token or not compare_digest(token, provided):
+                return respond(403, {"error": "forbidden"})
             try:
-                length = int(self.headers.get("Content-Length", "0"))
+                command = common.loads(body)
             except ValueError:
-                self.answer(*respond(400, {"error": "invalid content length"}))
-                return
-            if not 0 <= length <= MAX_REQUEST:
-                self.answer(*respond(413, {"error": "body is too large"}))
-                return
-            body = self.rfile.read(length)
-            if self.path == "/internal/jobs":
-                provided = self.headers.get("X-Vote-Control", "")
-                if not token or not compare_digest(token, provided):
-                    self.answer(*respond(403, {"error": "forbidden"}))
-                    return
-                try:
-                    command = common.loads(body)
-                except ValueError:
-                    self.answer(*respond(400, {"error": "invalid job"}))
-                    return
-                control.submit(run_job, command)
-                self.answer(*respond(202, {"accepted": True}))
-                return
-            self.answer(*endpoint("POST", self.path, body))
+                return respond(400, {"error": "invalid job"})
+            control.submit(run_job, command)
+            return respond(202, {"accepted": True})
+        return endpoint(method, target, body)
 
-    ThreadingHTTPServer(("127.0.0.1", int(os.getenv("VOTE_PORT", "8790"))), Handler).serve_forever()
+    def application(environ, start_response):
+        environ["wsgi.multithread"] = True
+        origin = origins.get(environ.get("HTTP_ORIGIN"))
+        return local_response(start_response, dispatch_request(environ), origin)
+
+    with make_server(
+        "127.0.0.1", int(os.getenv("VOTE_PORT", "8790")), application,
+        server_class=LocalServer, handler_class=LocalRequestHandler,
+    ) as server:
+        Thread(target=scheduled, daemon=True).start()
+        server.serve_forever()
 
 
 if __name__ == "__main__":

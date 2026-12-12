@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
@@ -10,7 +11,7 @@ from uuid import uuid4
 from authority import Authority, MissingElection, RetryElection
 from core import common, protocol
 from service import (
-    DOWNLOAD_LINK_TYPE, authority as service_authority, local_server, public_handler,
+    DOWNLOAD_LINK_TYPE, authority as service_authority, local_response, local_server, public_handler,
 )
 from store import LocalStore
 
@@ -53,13 +54,7 @@ class AuthorityTests(unittest.TestCase):
             self.assertEqual(public_handler({**event, "rawQueryString": ""}, None)["statusCode"], 302)
             files.assert_called_with(election, "election.json")
 
-    def test_local_http_handler_only_writes_bodies_with_safe_content_types(self):
-        with patch.dict("os.environ", {"VOTE_LOCAL_CONTROL_TOKEN": "local-test"}), patch(
-            "threading.Thread"
-        ), patch("service.ThreadingHTTPServer") as server:
-            local_server()
-
-        handler_class = server.call_args.args[1]
+    def test_local_http_response_uses_safe_content_types(self):
         cases = (
             (200, "application/json", {"title": "Test <vote>"}, False,
              b'{"title":"Test \\u003cvote\\u003e"}'),
@@ -73,29 +68,69 @@ class AuthorityTests(unittest.TestCase):
             (204, None, b"", False, b""),
         )
         for status, content_type, body, attachment, expected in cases:
-            with self.subTest(status=status, content_type=content_type, body=body):
-                handler = handler_class.__new__(handler_class)
-                handler.headers = {}
-                handler.send_response = Mock()
-                handler.send_header = Mock()
-                handler.end_headers = Mock()
-                handler.wfile = Mock()
+            with self.subTest(status=status, content_type=content_type):
+                start_response = Mock()
                 headers = {"Content-Type": content_type} if content_type else {}
-                handler.answer(status, headers, body)
-                handler.send_response.assert_called_once_with(status if expected is not None else 500)
-                handler.send_header.assert_any_call("X-Content-Type-Options", "nosniff")
-                self.assertEqual(
-                    call("Content-Disposition", "attachment") in handler.send_header.call_args_list,
-                    attachment,
-                )
+                response = local_response(start_response, (status, headers, body), None)
+                try:
+                    data = b"".join(response)
+                finally:
+                    if attachment:
+                        response.close()
+                start_response.assert_called_once()
+                result_status, response_headers = start_response.call_args.args
+                response_headers = dict(response_headers)
+                self.assertEqual(int(result_status.split()[0]), status if expected is not None else 500)
+                self.assertEqual(response_headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(response_headers["Content-Length"], str(len(data)))
+                self.assertEqual(response_headers.get("Content-Disposition"), "attachment" if attachment else None)
                 if expected is not None:
-                    if content_type:
-                        handler.send_header.assert_any_call("Content-Type", content_type)
-                    handler.wfile.write.assert_called_once_with(expected)
+                    self.assertEqual(response_headers.get("Content-Type"), content_type)
+                    self.assertEqual(data, expected)
                 else:
-                    handler.send_header.assert_any_call("Content-Type", "application/json")
-                    data = handler.wfile.write.call_args.args[0]
+                    self.assertEqual(response_headers["Content-Type"], "application/json")
                     self.assertEqual(common.loads(data), {"error": "unexpected response type"})
+
+    def test_local_application_preserves_routing_cors_and_job_authentication(self):
+        origin = "http://127.0.0.1:5173"
+        settings = {"VOTE_LOCAL_CONTROL_TOKEN": "local-test", "VOTE_LOCAL_ALLOWED_ORIGINS": origin}
+        with patch.dict("os.environ", settings), patch("threading.Thread"), patch(
+            "wsgiref.simple_server.make_server"
+        ) as server, patch("concurrent.futures.ThreadPoolExecutor") as pool, patch("service.endpoint") as endpoint:
+            local_server()
+            host, _, application = server.call_args.args
+            self.assertEqual(host, "127.0.0.1")
+            self.assertTrue(server.call_args.kwargs["server_class"].daemon_threads)
+
+            def request(method, target, body=b"", **headers):
+                environ = {
+                    "REQUEST_METHOD": method, "funding_vote.request_target": target,
+                    "CONTENT_LENGTH": str(len(body)), "wsgi.input": BytesIO(body), **headers,
+                }
+                start_response = Mock()
+                data = b"".join(application(environ, start_response))
+                status, response_headers = start_response.call_args.args
+                return int(status.split()[0]), dict(response_headers), data
+
+            status, headers, data = request("OPTIONS", "/", HTTP_ORIGIN=origin)
+            self.assertEqual((status, data), (204, b""))
+            self.assertEqual(headers["Access-Control-Allow-Origin"], origin)
+            self.assertNotIn("Content-Type", headers)
+            location = "https://votes.example.com/ballot?token=fixture"
+            endpoint.return_value = (302, {"Location": location}, b"")
+            target = "/elections/id/files/election.json?direct=0"
+            status, headers, data = request("GET", target, HTTP_ORIGIN="https://others.example.com")
+            endpoint.assert_called_once_with("GET", target)
+            self.assertEqual((status, headers["Location"], data), (302, location, b""))
+            self.assertNotIn("Access-Control-Allow-Origin", headers)
+
+            command = b'{"action":"close","id":"test"}'
+            self.assertEqual(request("POST", "/internal/jobs", command)[0], 403)
+            self.assertEqual(request("POST", "/internal/jobs", command, CONTENT_LENGTH="bad")[0], 400)
+            self.assertEqual(request("POST", "/internal/jobs", command, CONTENT_LENGTH="24577")[0], 413)
+            self.assertEqual(request("POST", "/internal/jobs", command, HTTP_X_VOTE_CONTROL="local-test")[0], 202)
+            pool.return_value.submit.assert_called_once()
+            self.assertEqual(pool.return_value.submit.call_args.args[1], common.loads(command))
 
     def test_aws_download_signer_uses_the_regional_storage_endpoint(self):
         boto3 = Mock()

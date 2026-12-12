@@ -58,10 +58,16 @@ Exercise registration with eligible and ineligible leads, concurrent submission,
 client retry, manual and timed close, missing organizations, and independent CLI
 verification. Save the fingerprint while the election is open.
 
-For independent CLI verification from this directory, use
-`python ni_vote.py verify PUBLIC_DIR --fingerprint SAVED_FINGERPRINT`,
-and optionally supply `--receipt YOUR_RECEIPT`. The four-file download can also be
-reassembled by downloading each file served by the authority.
+For independent CLI verification, open a terminal in the exported public directory
+and run:
+
+    python /path/to/core/src/fundingVote/ni_vote.py verify . --fingerprint SAVED_FINGERPRINT
+
+You can also pass `--receipt YOUR_RECEIPT`. Run the CLI from a dedicated working
+directory containing your inputs and outputs. File arguments are relative to that
+directory. Use regular files and directories in place of symbolic links. The
+four-file download can also be reassembled by downloading each file served by
+the authority.
 
 Wallets and live data are excluded from source. The public bundle is distinct from
 the private authority object store and the authenticated Core registration table.

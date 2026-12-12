@@ -15,6 +15,24 @@ from core import protocol as p, native, sealing
 CLI = Path(__file__).resolve().parents[1] / 'ni_vote.py'
 
 
+class CLIPathTests(unittest.TestCase):
+    def test_cli_rejects_paths_outside_its_workspace_and_symbolic_links(self):
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp)
+            nested = workspace / 'nested'
+            nested.mkdir()
+            (workspace / 'alias').symlink_to(nested, target_is_directory=True)
+            for path in (str(workspace / 'packet.json'), 'nested/../packet.json', 'alias/packet.json'):
+                with self.subTest(path=path):
+                    run = subprocess.run(
+                        [sys.executable, str(CLI), 'cast', '.', '--fingerprint', '00' * 32,
+                         '--wallet', 'wallet.json', '--choice', 'yes', '--out', path],
+                        cwd=workspace, capture_output=True, text=True,
+                    )
+                    self.assertEqual(run.returncode, 2, run.stderr)
+                    self.assertIn('argument --out:', run.stderr)
+
+
 class ProtocolTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -53,7 +71,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(p.verify(self.pub,self.fp,self.snap,[receipt]))
         (self.pub/'result.json').unlink();self.assertTrue(p.tally(self.pub,self.fp))
         out=p.export(self.pub,self.root/'export',self.fp);self.assertEqual({x.name for x in out.iterdir()},set(p.FILES))
-        run=subprocess.run([sys.executable,str(CLI),'verify',str(out),'--fingerprint',self.fp,'--receipt',receipt],capture_output=True,text=True)
+        run=subprocess.run([sys.executable,str(CLI),'verify','.','--fingerprint',self.fp,'--receipt',receipt],cwd=out,capture_output=True,text=True)
         self.assertEqual(run.returncode,0,run.stderr);self.assertEqual(run.stdout.strip(),'Verified: Pass')
     def test_uniform_complete_source_free_rows(self):
         board=self.board();self.assertEqual(len(board['rows']),3)
@@ -85,12 +103,12 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(set(closed_ack),{'body','signature'})
         self.assertEqual(closed_ack['body'],{'fingerprint':self.fp,'receipt':packet['receipt']})
         sealing.verify(self.manifest()['authority']['signing_key'],closed_ack['body'],closed_ack['signature'])
-        cast=subprocess.run([sys.executable,str(CLI),'cast',str(self.e),'--fingerprint',self.fp,
-                             '--wallet',str(self.root/'wallet0'),'--choice','yes','--out',str(self.root/'packet.json')],capture_output=True,text=True)
+        cast=subprocess.run([sys.executable,str(CLI),'cast','election','--fingerprint',self.fp,
+                             '--wallet','wallet0','--choice','yes','--out','packet.json'],cwd=self.root,capture_output=True,text=True)
         self.assertEqual(cast.returncode,0,cast.stderr)
         self.assertEqual(p.read(self.root/'packet.json'),packet)
         self.assertEqual((self.root/'packet.json').stat().st_mode & 0o777,0o600)
-        run=subprocess.run([sys.executable,str(CLI),'submit',str(self.e),'--fingerprint',self.fp,'--ballot',str(self.root/'packet.json')],capture_output=True,text=True)
+        run=subprocess.run([sys.executable,str(CLI),'submit','election','--fingerprint',self.fp,'--ballot','packet.json'],cwd=self.root,capture_output=True,text=True)
         self.assertEqual(run.returncode,0,run.stderr);self.assertEqual(run.stdout.strip(),'Receipt: '+packet['receipt'])
         self.clone(self.open_copy);ack=p.submit(self.e,self.fp,packet);saved=(self.a/'state.json').read_bytes()
         self.assertEqual(ack,closed_ack)
