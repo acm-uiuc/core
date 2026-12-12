@@ -24,6 +24,11 @@ import { createJwt } from "./utils.js";
 const voteId = "8b9e20e0-ccce-5f74-8a32-c46a979a94ee";
 const tableName = "test-funding-votes";
 const restartUrl = `/api/v1/fundingVotes/${voteId}/restart`;
+// Little-endian encodings immediately below and at the scalar modulus.
+const maxCanonicalCommitment =
+  "00000000fffffffffe5bfeff02a4bd5305d8a10908d83933487d9d2953a7ed73";
+const nonCanonicalCommitment =
+  "01000000fffffffffe5bfeff02a4bd5305d8a10908d83933487d9d2953a7ed73";
 vi.stubEnv("FUNDING_VOTE_CORE_TABLE", tableName);
 vi.stubEnv("FUNDING_VOTE_AUTHORITY_URL", "https://votes.example.com");
 const testerEmail = "tester@illinois.edu";
@@ -51,7 +56,7 @@ beforeEach(() => {
     deadline: "2024-12-02T20:00:00.000Z",
     rule: { numerator: 1, denominator: 2, inclusive: false, zeroPass: false },
     organizations: ["S01", "S02"],
-    commitments: { S02: "ab".repeat(32) },
+    commitments: { S02: "12".repeat(32) },
     revision: 4,
     phase: "preparing",
   });
@@ -303,7 +308,7 @@ test("only the configured tester can register for the test seat when selected", 
       headers: {
         authorization: `Bearer ${createJwt(undefined, ["1"], username)}`,
       },
-      payload: { orgId, commitment: "ab".repeat(32), authorityId },
+      payload: { orgId, commitment: maxCanonicalCommitment, authorityId },
     });
 
   const testId = testVote.json().voteId;
@@ -332,6 +337,82 @@ test("only the configured tester can register for the test seat when selected", 
     organizations: [tester],
     registeredOrgs: [tester],
   });
+});
+
+test("stores only canonical voting credentials and keeps registration retries idempotent", async () => {
+  addVotingLead();
+  const created = await create({ title: "Approve workshop budget" });
+  expect(created.statusCode).toBe(201);
+  const { voteId: id, authorityId } = created.json();
+  database.resetHistory();
+
+  const jwt = createJwt(undefined, ["1"], "voter@illinois.edu");
+  const register = (commitment: string) =>
+    app.inject({
+      method: "PUT",
+      url: `${createUrl}/${id}/registration`,
+      headers: { authorization: `Bearer ${jwt}` },
+      payload: { orgId: "S01", authorityId, commitment },
+    });
+
+  expect((await register("invalid")).statusCode).toBe(400);
+  expect((await register(nonCanonicalCommitment)).statusCode).toBe(400);
+  expect(
+    database.commandCalls(PutItemCommand, { TableName: tableName }),
+  ).toHaveLength(0);
+
+  expect((await register(maxCanonicalCommitment)).statusCode).toBe(200);
+  expect((await register(maxCanonicalCommitment)).statusCode).toBe(200);
+  expect(
+    database.commandCalls(PutItemCommand, { TableName: tableName }),
+  ).toHaveLength(1);
+  expect(records.get(id)?.commitments).toEqual({ S01: maxCanonicalCommitment });
+});
+
+test("keeps a legacy invalid credential resettable before opening voting", async () => {
+  const record = {
+    ...records.get(voteId)!,
+    phase: "registration" as const,
+    deadline: null,
+    commitments: { S01: maxCanonicalCommitment, S02: nonCanonicalCommitment },
+  };
+  records.set(voteId, record);
+  const headers = { authorization: `Bearer ${createJwt()}` };
+  const open = () =>
+    app.inject({ method: "POST", url: `${createUrl}/${voteId}/open`, headers });
+
+  queue.reset();
+  queue.on(SendMessageCommand).resolves({});
+  const previousQueue = process.env.FUNDING_VOTE_JOBS_QUEUE;
+  vi.stubEnv("FUNDING_VOTE_JOBS_QUEUE", "https://queue.example.test/qa");
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
+  try {
+    const rejected = await open();
+    expect(rejected.statusCode).toBe(409);
+    expect(rejected.json().message).toContain("S02");
+    expect(records.get(voteId)).toEqual(record);
+    expect(
+      database.commandCalls(PutItemCommand, { TableName: tableName }),
+    ).toHaveLength(0);
+    expect(queue.commandCalls(SendMessageCommand)).toHaveLength(0);
+
+    const reset = await app.inject({
+      method: "DELETE",
+      url: `${createUrl}/${voteId}/registration/S02`,
+      headers,
+    });
+    expect(reset.statusCode).toBe(200);
+    expect((await open()).statusCode).toBe(202);
+    expect(records.get(voteId)?.phase).toBe("preparing");
+    const jobs = queue.commandCalls(SendMessageCommand);
+    expect(jobs).toHaveLength(1);
+    expect(JSON.parse(jobs[0].args[0].input.MessageBody!)).toMatchObject({
+      action: "prepare",
+      request: { commitments: [maxCanonicalCommitment] },
+    });
+  } finally {
+    vi.stubEnv("FUNDING_VOTE_JOBS_QUEUE", previousQueue);
+  }
 });
 
 test("creates independent votes with a title and optional description", async () => {

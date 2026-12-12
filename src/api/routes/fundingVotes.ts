@@ -31,6 +31,7 @@ import {
 } from "common/errors/index.js";
 import { AppRoles } from "common/roles.js";
 import {
+  fundingVoteCommitment,
   fundingVoteCreate,
   fundingVoteId,
   fundingVoteOrganizationId,
@@ -424,6 +425,18 @@ const voteRoutes: FastifyPluginAsync = async (fastify) => {
           return reply
             .code(409)
             .send({ message: "The voting deadline has passed." });
+        }
+        // Older registrations may have been saved before credential validation.
+        if (vote.phase === "registration") {
+          const invalid = Object.entries(vote.commitments).find(
+            ([, commitment]) =>
+              !fundingVoteCommitment.safeParse(commitment).success,
+          );
+          if (invalid) {
+            return reply.code(409).send({
+              message: `Reset the invalid credential for ${invalid[0]} before opening voting.`,
+            });
+          }
         }
         const updated = {
           ...vote,

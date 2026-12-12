@@ -14,6 +14,16 @@ export const fundingVoteOrganizationId = z.union([
 
 export const sha256Hex = z.string().regex(/^[0-9a-f]{64}$/);
 
+const bls12381ScalarModulus =
+  "73eda753299d7d483339d80809a1d80553bda402fffe5bfeffffffff00000001";
+
+export const fundingVoteCommitment = sha256Hex.refine((commitment) => {
+  // Arkworks encodes scalars in little-endian byte order. Fixed-width
+  // big-endian hex strings compare in numeric order.
+  const bigEndian = commitment.match(/../g)?.reverse().join("");
+  return bigEndian !== undefined && bigEndian < bls12381ScalarModulus;
+}, "Invalid voting credential.");
+
 export const fundingVoteRule = z
   .object({
     numerator: z.number().int().min(0).max(10_000),
@@ -61,7 +71,7 @@ export const fundingVoteCreate = z.object({
 
 export const fundingVoteRegistration = z.object({
   orgId: fundingVoteOrganizationId,
-  commitment: sha256Hex,
+  commitment: fundingVoteCommitment,
   authorityId: z.uuidv4().optional(),
 });
 
