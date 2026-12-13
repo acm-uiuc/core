@@ -275,6 +275,23 @@ describe("POST /api/v1/fundingRequests/:requestId/withdraw: email", () => {
     expect(body.payload.content).toContain("The event was canceled.");
   });
 
+  test("user-typed text in the email can't inject HTML", async () => {
+    await app.ready();
+    leadOf("C01");
+    mockStoredRow({ title: "<b>Urgent</b> pizza" });
+    await withdrawAs(LEAD, {
+      reason: '<a href="https://evil.example">Click here</a>',
+    });
+    const body = JSON.parse(
+      sqsMock.commandCalls(SendMessageCommand)[0].args[0].input.MessageBody!,
+    );
+    expect(body.payload.content).not.toMatch(/<a |<b>/);
+    expect(body.payload.content).toContain("&lt;b&gt;Urgent&lt;/b&gt; pizza");
+    expect(body.payload.content).toContain(
+      "&lt;a href=&quot;https://evil.example&quot;&gt;Click here&lt;/a&gt;",
+    );
+  });
+
   test("still succeeds if the email can't be queued", async () => {
     await app.ready();
     leadOf("C01");

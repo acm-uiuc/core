@@ -49,6 +49,7 @@ import {
   buildFundingRequestEditItems,
   buildFundingRequestStatusItems,
   diffFundingRequest,
+  escapeHtml,
   getAccessibleFundingRequest,
   getAccessibleFundingRequestRow,
   getFundingRequestHistory,
@@ -548,7 +549,7 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
             payload: {
               to: [existing.createdBy],
               subject: "Funding Request Status Updated",
-              content: `Your funding request "${existing.title}" is now "${formatFundingRequestStatus(status)}"${amountText}.\n\nNotes from the treasurer:\n${notes}`,
+              content: `Your funding request "${escapeHtml(existing.title)}" is now "${formatFundingRequestStatus(status)}"${amountText}.\n\nNotes from the treasurer:\n${escapeHtml(notes)}`,
               callToActionButton: {
                 name: "View Funding Request",
                 url: `${fastify.environmentConfig.UserFacingUrl}/fundingRequests/${requestId}`,
@@ -716,7 +717,7 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
             payload: {
               to: [notificationRecipients[fastify.runEnvironment].Treasurer],
               subject: "Funding Request Withdrawn",
-              content: `The funding request "${existing.title}" for ${formatCentsAsUsd(existing.requestedAmountCents)} from ${Organizations[existing.orgId].name} was withdrawn.\n\nReason:\n${reason}`,
+              content: `The funding request "${escapeHtml(existing.title)}" for ${formatCentsAsUsd(existing.requestedAmountCents)} from ${Organizations[existing.orgId].name} was withdrawn.\n\nReason:\n${escapeHtml(reason)}`,
               callToActionButton: {
                 name: "View Funding Request",
                 url: `${fastify.environmentConfig.UserFacingUrl}/fundingRequests/${requestId}`,

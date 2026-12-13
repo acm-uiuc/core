@@ -348,6 +348,23 @@ describe("POST /api/v1/fundingRequests/:requestId/status: email", () => {
     );
   });
 
+  test("user-typed text in the email can't inject HTML", async () => {
+    await app.ready();
+    mockStoredRow({ title: 'Pizza <img src="x" onerror="alert(1)">' });
+    await postStatusAs(TREASURER, {
+      status: FundingRequestStatus.DENIED,
+      notes: '<a href="https://evil.example">Verify your account</a>',
+    });
+    const body = JSON.parse(
+      sqsMock.commandCalls(SendMessageCommand)[0].args[0].input.MessageBody!,
+    );
+    expect(body.payload.content).not.toContain("<a ");
+    expect(body.payload.content).not.toContain("<img");
+    expect(body.payload.content).toContain(
+      "&lt;a href=&quot;https://evil.example&quot;&gt;Verify your account&lt;/a&gt;",
+    );
+  });
+
   test("still succeeds if the email can't be queued", async () => {
     await app.ready();
     sqsMock.on(SendMessageCommand).rejects(new Error("queue down"));
