@@ -8,6 +8,7 @@ export enum FundingRequestStatus {
   DENIED = "denied",
   PAID = "paid",
   EDITED = "edited",
+  WITHDRAWN = "withdrawn",
 }
 
 export const fundingRequestListQuery = z.object({
@@ -110,4 +111,95 @@ export type FundingRequestHistoryEntry = z.infer<
 >;
 export type FundingRequestHistoryResponse = z.infer<
   typeof fundingRequestHistoryResponse
+>;
+
+export const treasurerFundingRequestStatuses = [
+  FundingRequestStatus.APPROVED,
+  FundingRequestStatus.DENIED,
+  FundingRequestStatus.NEEDS_UPDATE,
+  FundingRequestStatus.PAID,
+] as const;
+export type TreasurerFundingRequestStatus =
+  (typeof treasurerFundingRequestStatuses)[number];
+
+export const allowedFundingRequestStatusTransitions: Record<
+  FundingRequestStatus,
+  readonly TreasurerFundingRequestStatus[]
+> = {
+  [FundingRequestStatus.SUBMITTED]: [
+    FundingRequestStatus.APPROVED,
+    FundingRequestStatus.DENIED,
+    FundingRequestStatus.NEEDS_UPDATE,
+  ],
+  [FundingRequestStatus.NEEDS_UPDATE]: [
+    FundingRequestStatus.APPROVED,
+    FundingRequestStatus.DENIED,
+  ],
+  [FundingRequestStatus.APPROVED]: [FundingRequestStatus.PAID],
+  [FundingRequestStatus.DENIED]: [],
+  [FundingRequestStatus.PAID]: [],
+  [FundingRequestStatus.EDITED]: [],
+  [FundingRequestStatus.WITHDRAWN]: [],
+};
+
+export const withdrawableFundingRequestStatuses = [
+  FundingRequestStatus.SUBMITTED,
+  FundingRequestStatus.NEEDS_UPDATE,
+] as const;
+
+export const isWithdrawableFundingRequestStatus = (
+  status: FundingRequestStatus | undefined,
+): boolean =>
+  !!status &&
+  (withdrawableFundingRequestStatuses as readonly string[]).includes(status);
+
+export const fundingRequestWithdrawSchema = z.object({
+  reason: z
+    .string()
+    .trim()
+    .min(1, "Please give a reason for withdrawing")
+    .max(500, "Reason cannot exceed 500 characters"),
+});
+export type FundingRequestWithdraw = z.infer<
+  typeof fundingRequestWithdrawSchema
+>;
+
+export const getNextFundingRequestStatuses = (
+  current: FundingRequestStatus,
+): readonly TreasurerFundingRequestStatus[] =>
+  allowedFundingRequestStatusTransitions[current] ?? [];
+
+export const fundingRequestStatusUpdateSchema = z
+  .object({
+    status: z.enum(treasurerFundingRequestStatuses),
+    notes: z
+      .string()
+      .trim()
+      .min(1, "Please add a note explaining this status change")
+      .max(1000, "Notes cannot exceed 1000 characters"),
+    approvedAmountCents: z
+      .number()
+      .int("Amount must be a whole number of cents")
+      .positive("Approved amount must be greater than $0")
+      .optional(),
+  })
+  .superRefine((body, ctx) => {
+    const approving = body.status === FundingRequestStatus.APPROVED;
+    if (approving && body.approvedAmountCents === undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["approvedAmountCents"],
+        message: "An approved amount is required when approving a request.",
+      });
+    }
+    if (!approving && body.approvedAmountCents !== undefined) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["approvedAmountCents"],
+        message: "An approved amount can only be set when approving.",
+      });
+    }
+  });
+export type FundingRequestStatusUpdate = z.infer<
+  typeof fundingRequestStatusUpdateSchema
 >;

@@ -8,11 +8,14 @@ import { AxiosError, AxiosHeaders } from "axios";
 import { UserResolverProvider } from "@ui/components/NameOptionalCard";
 import { ViewFundingRequestPage } from "./ViewFundingRequest.page";
 import { FundingRequestStatus } from "@common/types/fundingRequest";
+import { AppRoles } from "@common/roles";
+import { getUserRoles } from "@ui/components/AuthGuard";
 
 const mockGet = vi.fn();
 const mockPatch = vi.fn();
+const mockPost = vi.fn();
 vi.mock("@ui/util/api", () => ({
-  useApi: () => ({ get: mockGet, patch: mockPatch }),
+  useApi: () => ({ get: mockGet, patch: mockPatch, post: mockPost }),
 }));
 
 const auth = vi.hoisted(() => ({
@@ -297,5 +300,183 @@ describe("ViewFundingRequestPage editing", () => {
     expect(dialog).toHaveTextContent("Edit details");
     expect(dialog).toHaveTextContent("$100.00");
     expect(dialog).toHaveTextContent("$125.50");
+  });
+});
+
+describe("ViewFundingRequestPage treasurer view", () => {
+  const mockData = (overrides: Record<string, unknown> = {}) =>
+    mockGet.mockImplementation(async (url: string) => ({
+      data: url.endsWith("/history")
+        ? historyData
+        : { ...requestData, ...overrides },
+    }));
+
+  const asTreasurer = () =>
+    vi.mocked(getUserRoles).mockResolvedValue([AppRoles.FUNDING_REQUEST_ADMIN]);
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockPatch.mockReset();
+    mockPost.mockReset();
+    auth.orgRolesFromLogin = [];
+    auth.cache = null;
+    vi.mocked(getUserRoles).mockResolvedValue([]);
+    mockData();
+  });
+
+  afterAll(() => {
+    vi.mocked(getUserRoles).mockResolvedValue([]);
+  });
+
+  it("shows the treasurer an Update Status section", async () => {
+    asTreasurer();
+    renderPage();
+    expect(await screen.findByText("Update Status")).toBeVisible();
+  });
+
+  it("hides Update Status from everyone else, including org leads", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    vi.mocked(getUserRoles).mockResolvedValue([
+      AppRoles.FUNDING_REQUEST_VIEW_ALL,
+      AppRoles.AT_LEAST_ONE_ORG_MANAGER,
+    ]);
+    renderPage();
+    expect(await screen.findByText("This request is editable")).toBeVisible();
+    expect(screen.queryByText("Update Status")).toBeNull();
+  });
+
+  it("lets the treasurer edit a request from an org they don't lead", async () => {
+    asTreasurer();
+    renderPage();
+    expect(await screen.findByText("This request is editable")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Save changes" })).toBeVisible();
+  });
+
+  it("submits a status change and reloads the request", async () => {
+    asTreasurer();
+    mockPost.mockResolvedValue({ data: { id: "req-1", status: "denied" } });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Update Status");
+    await user.click(screen.getByPlaceholderText("Select new status"));
+    await user.click(
+      screen.getByRole("option", { name: "Denied", hidden: true }),
+    );
+    await user.type(screen.getByLabelText(/Status Message/), "Out of budget.");
+    await user.click(
+      screen.getByRole("button", { name: "Submit Status Update" }),
+    );
+
+    await waitFor(() =>
+      expect(mockPost).toHaveBeenCalledWith(
+        "/api/v1/fundingRequests/req-1/status",
+        { status: FundingRequestStatus.DENIED, notes: "Out of budget." },
+      ),
+    );
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(4));
+  });
+
+  it("keeps the treasurer's message if the status update fails", async () => {
+    asTreasurer();
+    mockPost.mockRejectedValue(httpError(409));
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("Update Status");
+    await user.click(screen.getByPlaceholderText("Select new status"));
+    await user.click(
+      screen.getByRole("option", { name: "Denied", hidden: true }),
+    );
+    await user.type(screen.getByLabelText(/Status Message/), "Out of budget.");
+    await user.click(
+      screen.getByRole("button", { name: "Submit Status Update" }),
+    );
+
+    await waitFor(() => expect(mockPost).toHaveBeenCalled());
+    expect(screen.getByLabelText(/Status Message/)).toHaveValue(
+      "Out of budget.",
+    );
+    expect(mockGet).toHaveBeenCalledTimes(2);
+  });
+
+  it("shows a finalized message once a request is paid", async () => {
+    asTreasurer();
+    mockData({ status: FundingRequestStatus.PAID, approvedAmountCents: 10000 });
+    renderPage();
+    expect(await screen.findByText(/has been finalized/)).toBeVisible();
+  });
+});
+
+describe("ViewFundingRequestPage withdrawing", () => {
+  const mockData = (overrides: Record<string, unknown> = {}) =>
+    mockGet.mockImplementation(async (url: string) => ({
+      data: url.endsWith("/history")
+        ? historyData
+        : { ...requestData, ...overrides },
+    }));
+
+  const withdrawButton = () =>
+    screen.queryByRole("button", { name: "Withdraw funding request" });
+
+  beforeEach(() => {
+    mockGet.mockReset();
+    mockPost.mockReset();
+    auth.orgRolesFromLogin = [];
+    auth.cache = null;
+    vi.mocked(getUserRoles).mockResolvedValue([]);
+    mockData();
+  });
+
+  it("lets a lead of the org withdraw an open request", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    renderPage();
+    await screen.findByText("This request is editable");
+    expect(withdrawButton()).toBeVisible();
+  });
+
+  it("doesn't offer withdraw to someone who doesn't lead the org", async () => {
+    auth.orgRolesFromLogin = [{ org: "S01", role: "LEAD" }];
+    renderPage();
+    await screen.findByText("Pizza for our workshop.");
+    expect(withdrawButton()).toBeNull();
+  });
+
+  it("doesn't offer withdraw to the treasurer", async () => {
+    vi.mocked(getUserRoles).mockResolvedValue([AppRoles.FUNDING_REQUEST_ADMIN]);
+    renderPage();
+    await screen.findByText("Update Status");
+    expect(withdrawButton()).toBeNull();
+  });
+
+  it("doesn't offer withdraw once the request is approved", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    mockData({
+      status: FundingRequestStatus.APPROVED,
+      approvedAmountCents: 10000,
+    });
+    renderPage();
+    await screen.findByText("$100.00");
+    expect(withdrawButton()).toBeNull();
+  });
+
+  it("withdraws with a reason and reloads the request", async () => {
+    auth.orgRolesFromLogin = [{ org: "C01", role: "LEAD" }];
+    mockPost.mockResolvedValue({ data: { id: "req-1", status: "withdrawn" } });
+    const user = userEvent.setup();
+    renderPage();
+    await screen.findByText("This request is editable");
+    await user.click(withdrawButton()!);
+    await user.type(
+      screen.getByLabelText(/Reason for withdrawing/),
+      "The event was canceled.",
+    );
+    await user.click(screen.getByRole("button", { name: "Withdraw" }));
+
+    await waitFor(() =>
+      expect(mockPost).toHaveBeenCalledWith(
+        "/api/v1/fundingRequests/req-1/withdraw",
+        { reason: "The event was canceled." },
+      ),
+    );
+    await waitFor(() => expect(mockGet).toHaveBeenCalledTimes(4));
   });
 });

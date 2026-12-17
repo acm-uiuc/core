@@ -45,6 +45,7 @@ export const ManageFundingRequestsPage: React.FC = () => {
         service: "core",
         validRoles: [
           AppRoles.FUNDING_REQUEST_VIEW_ALL,
+          AppRoles.FUNDING_REQUEST_ADMIN,
           AppRoles.AT_LEAST_ONE_ORG_MANAGER,
         ],
       }}

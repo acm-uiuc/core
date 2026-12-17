@@ -7,7 +7,6 @@ import {
   BaseError,
   DatabaseInsertError,
   InternalServerError,
-  NotImplementedError,
   ResourceConflictError,
   UnauthorizedError,
   ValidationError,
@@ -39,12 +38,18 @@ import {
   fundingRequestListResponse,
   fundingRequestPostResponse,
   FundingRequestStatus,
+  fundingRequestStatusUpdateSchema,
+  fundingRequestWithdrawSchema,
+  getNextFundingRequestStatuses,
+  isWithdrawableFundingRequestStatus,
   formatFundingRequestStatus,
   isEditableFundingRequestStatus,
 } from "common/types/fundingRequest.js";
 import {
   buildFundingRequestEditItems,
+  buildFundingRequestStatusItems,
   diffFundingRequest,
+  escapeHtml,
   getAccessibleFundingRequest,
   getAccessibleFundingRequestRow,
   getFundingRequestHistory,
@@ -67,13 +72,19 @@ async function assertCanManageFundingRequest({
   fastify,
   request,
   orgId,
+  allowTreasurer = true,
 }: {
   fastify: FastifyInstance;
   request: FastifyRequest;
   orgId: OrganizationId;
+  allowTreasurer?: boolean;
 }): Promise<void> {
-  // TODO: let the treasurer role skip this check, like ROOM_REQUEST_ADMIN
-  // in assertCanManageRoomRequest, once that role exists.
+  if (
+    allowTreasurer &&
+    request.userRoles?.has(AppRoles.FUNDING_REQUEST_ADMIN)
+  ) {
+    return;
+  }
   if (!request.username) {
     throw new UnauthorizedError({ message: "User is not authenticated." });
   }
@@ -247,7 +258,11 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     "",
     {
       schema: withRoles(
-        [AppRoles.FUNDING_REQUEST_VIEW_ALL, AppRoles.AT_LEAST_ONE_ORG_MANAGER],
+        [
+          AppRoles.FUNDING_REQUEST_VIEW_ALL,
+          AppRoles.FUNDING_REQUEST_ADMIN,
+          AppRoles.AT_LEAST_ONE_ORG_MANAGER,
+        ],
         withTags(["Funding Requests"], {
           summary: "List funding requests the user can access.",
           querystring: fundingRequestListQuery,
@@ -288,7 +303,11 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     "/:requestId",
     {
       schema: withRoles(
-        [AppRoles.FUNDING_REQUEST_VIEW_ALL, AppRoles.AT_LEAST_ONE_ORG_MANAGER],
+        [
+          AppRoles.FUNDING_REQUEST_VIEW_ALL,
+          AppRoles.FUNDING_REQUEST_ADMIN,
+          AppRoles.AT_LEAST_ONE_ORG_MANAGER,
+        ],
         withTags(["Funding Requests"], {
           summary: "Get a single funding request.",
           params: requestIdParams,
@@ -321,7 +340,7 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     "/:requestId",
     {
       schema: withRoles(
-        [AppRoles.AT_LEAST_ONE_ORG_MANAGER],
+        [AppRoles.AT_LEAST_ONE_ORG_MANAGER, AppRoles.FUNDING_REQUEST_ADMIN],
         withTags(["Funding Requests"], {
           summary:
             "Edit a funding request. Only allowed while it is submitted or needs an update.",
@@ -423,29 +442,149 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // POST /fundingRequests/:requestId/status — update status (treasurer)
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
     "/:requestId/status",
     {
       schema: withRoles(
-        [],
+        [AppRoles.FUNDING_REQUEST_ADMIN],
         withTags(["Funding Requests"], {
-          summary: "Update the status of a funding request.",
+          summary: "Update the status of a funding request (treasurer only).",
           params: requestIdParams,
+          body: fundingRequestStatusUpdateSchema,
+          response: {
+            201: {
+              description: "The status was updated.",
+              content: {
+                "application/json": {
+                  schema: z.object({
+                    id: z.string(),
+                    status: z.enum(FundingRequestStatus),
+                  }),
+                },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const { requestId } = request.params;
+      const { status, notes, approvedAmountCents } = request.body;
+      const existing = await getAccessibleFundingRequestRow({
+        requestId,
+        username: request.username,
+        userRoles: request.userRoles,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        url: request.url,
+      });
+      if (
+        !getNextFundingRequestStatuses(existing.currentStatus).includes(status)
+      ) {
+        throw new ResourceConflictError({
+          message: `A funding request can't go from "${formatFundingRequestStatus(existing.currentStatus)}" to "${formatFundingRequestStatus(status)}".`,
+        });
+      }
+      if (
+        approvedAmountCents !== undefined &&
+        approvedAmountCents > existing.requestedAmountCents
+      ) {
+        throw new ValidationError({
+          message: `The approved amount can't be more than the ${formatCentsAsUsd(existing.requestedAmountCents)} requested.`,
+        });
+      }
+
+      const items = buildFundingRequestStatusItems({
+        existing,
+        status,
+        notes,
+        approvedAmountCents,
+        updatedBy: request.username,
+        now: new Date().toISOString(),
+      });
+      const logStatement = buildAuditLogTransactPut({
+        entry: {
+          module: Modules.FUNDING_REQUESTS,
+          actor: request.username,
+          target: `${existing.semesterId}/${requestId}`,
+          requestId: request.id,
+          message: `Changed funding request status from "${existing.currentStatus}" to "${status}".`,
+        },
+      });
+      try {
+        await fastify.dynamoClient.send(
+          new TransactWriteItemsCommand({
+            TransactItems: [...items, ...(logStatement ? [logStatement] : [])],
+          }),
+        );
+      } catch (e) {
+        if (e instanceof BaseError) {
+          throw e;
+        }
+        if (
+          e instanceof TransactionCanceledException &&
+          e.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed"
+        ) {
+          throw new ResourceConflictError({
+            message:
+              "This funding request changed while you were updating it. Reload the page and try again.",
+          });
+        }
+        request.log.error(e);
+        throw new DatabaseInsertError({
+          message: "Could not update funding request status.",
+        });
+      }
+
+      try {
+        const amountText =
+          approvedAmountCents === undefined
+            ? ""
+            : ` for ${formatCentsAsUsd(approvedAmountCents)}`;
+        const sqsPayload: SQSPayload<AvailableSQSFunctions.EmailNotifications> =
+          {
+            function: AvailableSQSFunctions.EmailNotifications,
+            metadata: { initiator: request.username, reqId: request.id },
+            payload: {
+              to: [existing.createdBy],
+              subject: "Funding Request Status Updated",
+              content: `Your funding request "${escapeHtml(existing.title)}" is now "${formatFundingRequestStatus(status)}"${amountText}.\n\nNotes from the treasurer:\n${escapeHtml(notes)}`,
+              callToActionButton: {
+                name: "View Funding Request",
+                url: `${fastify.environmentConfig.UserFacingUrl}/fundingRequests/${requestId}`,
+              },
+            },
+          };
+        if (!fastify.sqsClient) {
+          fastify.sqsClient = new SQSClient({
+            region: genericConfig.AwsRegion,
+          });
+        }
+        await fastify.sqsClient.send(
+          new SendMessageCommand({
+            QueueUrl: fastify.environmentConfig.SqsQueueUrl,
+            MessageBody: JSON.stringify(sqsPayload),
+            MessageGroupId: "fundingRequestNotification",
+          }),
+        );
+      } catch (e) {
+        request.log.error(e, "Could not queue funding request status email.");
+      }
+
+      return reply.status(201).send({ id: requestId, status });
+    }),
   );
 
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
     "/:requestId/history",
     {
       schema: withRoles(
-        [AppRoles.FUNDING_REQUEST_VIEW_ALL, AppRoles.AT_LEAST_ONE_ORG_MANAGER],
+        [
+          AppRoles.FUNDING_REQUEST_VIEW_ALL,
+          AppRoles.FUNDING_REQUEST_ADMIN,
+          AppRoles.AT_LEAST_ONE_ORG_MANAGER,
+        ],
         withTags(["Funding Requests"], {
           summary: "Get the history of a funding request.",
           params: requestIdParams,
@@ -479,22 +618,135 @@ const fundingRequestRoutes: FastifyPluginAsync = async (fastify, _options) => {
     }),
   );
 
-  // POST /fundingRequests/:requestId/withdraw — withdraw a request
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
     "/:requestId/withdraw",
     {
       schema: withRoles(
-        [],
+        [AppRoles.AT_LEAST_ONE_ORG_MANAGER],
         withTags(["Funding Requests"], {
-          summary: "Withdraw a funding request.",
+          summary:
+            "Withdraw a funding request. Only a lead of the request's organization can withdraw it, while it is submitted or needs an update.",
           params: requestIdParams,
+          body: fundingRequestWithdrawSchema,
+          response: {
+            201: {
+              description: "The funding request was withdrawn.",
+              content: {
+                "application/json": {
+                  schema: z.object({
+                    id: z.string(),
+                    status: z.literal(FundingRequestStatus.WITHDRAWN),
+                  }),
+                },
+              },
+            },
+          },
         }),
       ),
       onRequest: fastify.authorizeFromSchema,
     },
-    async (_request, _reply) => {
-      throw new NotImplementedError({});
-    },
+    assertAuthenticated(async (request, reply) => {
+      const { requestId } = request.params;
+      const { reason } = request.body;
+      const existing = await getAccessibleFundingRequestRow({
+        requestId,
+        username: request.username,
+        userRoles: request.userRoles,
+        dynamoClient: fastify.dynamoClient,
+        logger: request.log,
+        url: request.url,
+      });
+      await assertCanManageFundingRequest({
+        fastify,
+        request,
+        orgId: existing.orgId,
+        allowTreasurer: false,
+      });
+      if (!isWithdrawableFundingRequestStatus(existing.currentStatus)) {
+        throw new ResourceConflictError({
+          message: `A funding request can't be withdrawn while it is "${formatFundingRequestStatus(existing.currentStatus)}".`,
+        });
+      }
+
+      const items = buildFundingRequestStatusItems({
+        existing,
+        status: FundingRequestStatus.WITHDRAWN,
+        notes: reason,
+        updatedBy: request.username,
+        now: new Date().toISOString(),
+      });
+      const logStatement = buildAuditLogTransactPut({
+        entry: {
+          module: Modules.FUNDING_REQUESTS,
+          actor: request.username,
+          target: `${existing.semesterId}/${requestId}`,
+          requestId: request.id,
+          message: "Withdrew funding request.",
+        },
+      });
+      try {
+        await fastify.dynamoClient.send(
+          new TransactWriteItemsCommand({
+            TransactItems: [...items, ...(logStatement ? [logStatement] : [])],
+          }),
+        );
+      } catch (e) {
+        if (e instanceof BaseError) {
+          throw e;
+        }
+        if (
+          e instanceof TransactionCanceledException &&
+          e.CancellationReasons?.[0]?.Code === "ConditionalCheckFailed"
+        ) {
+          throw new ResourceConflictError({
+            message:
+              "This funding request changed before it could be withdrawn. Reload the page and try again.",
+          });
+        }
+        request.log.error(e);
+        throw new DatabaseInsertError({
+          message: "Could not withdraw funding request.",
+        });
+      }
+
+      try {
+        const sqsPayload: SQSPayload<AvailableSQSFunctions.EmailNotifications> =
+          {
+            function: AvailableSQSFunctions.EmailNotifications,
+            metadata: { initiator: request.username, reqId: request.id },
+            payload: {
+              to: [notificationRecipients[fastify.runEnvironment].Treasurer],
+              subject: "Funding Request Withdrawn",
+              content: `The funding request "${escapeHtml(existing.title)}" for ${formatCentsAsUsd(existing.requestedAmountCents)} from ${Organizations[existing.orgId].name} was withdrawn.\n\nReason:\n${escapeHtml(reason)}`,
+              callToActionButton: {
+                name: "View Funding Request",
+                url: `${fastify.environmentConfig.UserFacingUrl}/fundingRequests/${requestId}`,
+              },
+            },
+          };
+        if (!fastify.sqsClient) {
+          fastify.sqsClient = new SQSClient({
+            region: genericConfig.AwsRegion,
+          });
+        }
+        await fastify.sqsClient.send(
+          new SendMessageCommand({
+            QueueUrl: fastify.environmentConfig.SqsQueueUrl,
+            MessageBody: JSON.stringify(sqsPayload),
+            MessageGroupId: "fundingRequestNotification",
+          }),
+        );
+      } catch (e) {
+        request.log.error(
+          e,
+          "Could not queue funding request withdrawal email.",
+        );
+      }
+
+      return reply
+        .status(201)
+        .send({ id: requestId, status: FundingRequestStatus.WITHDRAWN });
+    }),
   );
 };
 

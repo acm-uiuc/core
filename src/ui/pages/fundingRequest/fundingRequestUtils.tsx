@@ -2,6 +2,7 @@ import React from "react";
 import {
   IconCash,
   IconCircleCheck,
+  IconCircleX,
   IconExclamationCircle,
   IconPencil,
   IconProgressCheck,
@@ -22,6 +23,8 @@ export const getFundingRequestStatusColor = (status: FundingRequestStatus) => {
       return "yellow";
     case FundingRequestStatus.SUBMITTED:
       return "blue";
+    case FundingRequestStatus.WITHDRAWN:
+      return "dark";
     default:
       return "gray";
   }
@@ -40,6 +43,8 @@ export const getFundingRequestStatusIcon = (status: FundingRequestStatus) => {
       return <IconQuestionMark {...props} />;
     case FundingRequestStatus.EDITED:
       return <IconPencil {...props} />;
+    case FundingRequestStatus.WITHDRAWN:
+      return <IconCircleX {...props} />;
     default:
       return <IconProgressCheck {...props} />;
   }
