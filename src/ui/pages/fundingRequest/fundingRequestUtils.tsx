@@ -3,6 +3,7 @@ import {
   IconCash,
   IconCircleCheck,
   IconExclamationCircle,
+  IconPencil,
   IconProgressCheck,
   IconQuestionMark,
 } from "@tabler/icons-react";
@@ -37,6 +38,8 @@ export const getFundingRequestStatusIcon = (status: FundingRequestStatus) => {
       return <IconExclamationCircle {...props} />;
     case FundingRequestStatus.NEEDS_UPDATE:
       return <IconQuestionMark {...props} />;
+    case FundingRequestStatus.EDITED:
+      return <IconPencil {...props} />;
     default:
       return <IconProgressCheck {...props} />;
   }

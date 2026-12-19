@@ -1,7 +1,11 @@
 import { beforeEach, describe, expect, test, vi } from "vitest";
 import init from "../../src/api/server.js";
 import { mockClient } from "aws-sdk-client-mock";
-import { DynamoDBClient, QueryCommand } from "@aws-sdk/client-dynamodb";
+import {
+  DynamoDBClient,
+  GetItemCommand,
+  QueryCommand,
+} from "@aws-sdk/client-dynamodb";
 import { marshall } from "@aws-sdk/util-dynamodb";
 import supertest from "supertest";
 import { createJwt } from "./utils.js";
@@ -69,10 +73,14 @@ const historyRow = (
     ...extra,
   });
 
-const mockMainTable = (items: ReturnType<typeof mainRow>[]) =>
+const mockMainTable = (items: ReturnType<typeof mainRow>[]) => {
   ddbMock
     .on(QueryCommand, { TableName: genericConfig.FundingRequestsTableName })
     .resolves({ Items: items });
+  ddbMock
+    .on(GetItemCommand, { TableName: genericConfig.FundingRequestsTableName })
+    .resolves({ Item: items[0] });
+};
 
 const mockHistoryTable = (items: ReturnType<typeof historyRow>[]) =>
   ddbMock
@@ -147,6 +155,29 @@ describe("GET /api/v1/fundingRequests/:requestId", () => {
       ExpressionAttributeValues: { ":requestId": { S: REQUEST_ID } },
     });
     expect(getUserOrgRoles).not.toHaveBeenCalled();
+  });
+
+  test("reads the row itself with a consistent read, since the index can lag", async () => {
+    await app.ready();
+    ddbMock
+      .on(QueryCommand, { TableName: genericConfig.FundingRequestsTableName })
+      .resolves({ Items: [mainRow({ title: "Old title" })] });
+    ddbMock
+      .on(GetItemCommand, { TableName: genericConfig.FundingRequestsTableName })
+      .resolves({ Item: mainRow({ title: "New title" }) });
+    const response = await supertest(app.server)
+      .get(detailUrl)
+      .set("authorization", `Bearer ${jwtFor(ADMIN)}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.body.title).toBe("New title");
+    expect(ddbMock.commandCalls(GetItemCommand)[0].args[0].input).toEqual({
+      TableName: genericConfig.FundingRequestsTableName,
+      Key: marshall({
+        semesterId: "fa26",
+        "orgId#requestId": `C01#${REQUEST_ID}`,
+      }),
+      ConsistentRead: true,
+    });
   });
 
   test("includes the approved amount once it is set", async () => {
@@ -278,6 +309,33 @@ describe("GET /api/v1/fundingRequests/:requestId/history", () => {
       ExpressionAttributeValues: { ":requestId": { S: REQUEST_ID } },
       ScanIndexForward: true,
     });
+  });
+
+  test("includes what changed for edits", async () => {
+    await app.ready();
+    mockMainTable([mainRow()]);
+    mockHistoryTable([
+      historyRow("2026-11-02T15:00:00.000Z", FundingRequestStatus.EDITED, {
+        createdBy: "lead@illinois.edu",
+        notes: "Fixed the amount",
+        diff: JSON.stringify({
+          requestedAmountCents: { old: 12550, new: 13000 },
+        }),
+      }),
+    ]);
+    const response = await supertest(app.server)
+      .get(historyUrl)
+      .set("authorization", `Bearer ${jwtFor(ADMIN)}`);
+    expect(response.statusCode).toBe(200);
+    expect(response.body).toEqual([
+      {
+        status: FundingRequestStatus.EDITED,
+        createdAt: "2026-11-02T15:00:00.000Z",
+        createdBy: "lead@illinois.edu",
+        notes: "Fixed the amount",
+        diff: { requestedAmountCents: { old: 12550, new: 13000 } },
+      },
+    ]);
   });
 
   test("follows DynamoDB pagination", async () => {

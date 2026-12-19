@@ -1,13 +1,15 @@
 import React, { useEffect, useState } from "react";
 import { Alert, Anchor, Container, Loader } from "@mantine/core";
+import { notifications } from "@mantine/notifications";
 import { IconAlertCircle, IconArrowLeft } from "@tabler/icons-react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { isAxiosError } from "axios";
-import { AuthGuard } from "@ui/components/AuthGuard";
+import { AuthGuard, getCoreOrgRoles } from "@ui/components/AuthGuard";
 import { AppRoles } from "@common/roles";
 import { useApi } from "@ui/util/api";
 import {
   FundingRequestDetail,
+  FundingRequestEdit,
   FundingRequestHistoryResponse,
 } from "@common/types/fundingRequest";
 import FundingRequestDetails from "./FundingRequestDetails";
@@ -22,6 +24,30 @@ type LoadState =
       history: FundingRequestHistoryResponse;
     };
 
+const FundingRequestView: React.FC<{
+  request: FundingRequestDetail;
+  history: FundingRequestHistoryResponse;
+  onEdit: (payload: FundingRequestEdit) => Promise<void>;
+}> = ({ request, history, onEdit }) => {
+  const [leadOrgs, setLeadOrgs] = useState<string[]>([]);
+  useEffect(() => {
+    getCoreOrgRoles()
+      .then((orgRoles) =>
+        setLeadOrgs(
+          (orgRoles ?? []).filter((x) => x.role === "LEAD").map((x) => x.org),
+        ),
+      )
+      .catch(() => setLeadOrgs([]));
+  }, []);
+  return (
+    <FundingRequestDetails
+      request={request}
+      history={history}
+      onEdit={leadOrgs.includes(request.orgId) ? onEdit : undefined}
+    />
+  );
+};
+
 export const ViewFundingRequestPage: React.FC = () => {
   const { requestId } = useParams<{ requestId: string }>();
   const justCreated = !!(useLocation().state as { justCreated?: boolean })
@@ -29,27 +55,29 @@ export const ViewFundingRequestPage: React.FC = () => {
   const api = useApi("core");
   const [state, setState] = useState<LoadState>({ kind: "loading" });
 
+  const baseUrl = (id: string) =>
+    `/api/v1/fundingRequests/${encodeURIComponent(id)}`;
+  const load = (id: string) =>
+    Promise.all([
+      api.get<FundingRequestDetail>(baseUrl(id)),
+      api.get<FundingRequestHistoryResponse>(`${baseUrl(id)}/history`),
+    ]);
+
   useEffect(() => {
     if (!requestId) {
       return;
     }
     let cancelled = false;
     setState({ kind: "loading" });
-    const base = `/api/v1/fundingRequests/${encodeURIComponent(requestId)}`;
-    const load = () =>
-      Promise.all([
-        api.get<FundingRequestDetail>(base),
-        api.get<FundingRequestHistoryResponse>(`${base}/history`),
-      ]);
     const isNotFound = (e: unknown) =>
       isAxiosError(e) && e.response?.status === 404;
-    load()
+    load(requestId)
       .catch(async (e) => {
         if (!justCreated || !isNotFound(e)) {
           throw e;
         }
         await new Promise((resolve) => setTimeout(resolve, 1000));
-        return load();
+        return load(requestId);
       })
       .then(([requestResponse, historyResponse]) => {
         if (!cancelled) {
@@ -69,6 +97,27 @@ export const ViewFundingRequestPage: React.FC = () => {
       cancelled = true;
     };
   }, [requestId, justCreated]);
+
+  const editFundingRequest = async (payload: FundingRequestEdit) => {
+    if (!requestId) {
+      return;
+    }
+    await api.patch(baseUrl(requestId), payload);
+    try {
+      const [requestResponse, historyResponse] = await load(requestId);
+      setState({
+        kind: "loaded",
+        request: requestResponse.data,
+        history: historyResponse.data,
+      });
+    } catch {
+      notifications.show({
+        title: "Could not refresh funding request",
+        message: "Reload the page to see the latest version.",
+        color: "red",
+      });
+    }
+  };
 
   return (
     <AuthGuard
@@ -103,9 +152,10 @@ export const ViewFundingRequestPage: React.FC = () => {
           </Alert>
         )}
         {state.kind === "loaded" && (
-          <FundingRequestDetails
+          <FundingRequestView
             request={state.request}
             history={state.history}
+            onEdit={editFundingRequest}
           />
         )}
       </Container>

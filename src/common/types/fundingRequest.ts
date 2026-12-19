@@ -1,5 +1,5 @@
 import * as z from "zod/v4";
-import { illinoisSemesterId, OrgUniqueId } from "./generic.js";
+import { illinoisSemesterId, OrgUniqueId, requestEditDiff } from "./generic.js";
 
 export enum FundingRequestStatus {
   SUBMITTED = "submitted",
@@ -7,6 +7,7 @@ export enum FundingRequestStatus {
   APPROVED = "approved",
   DENIED = "denied",
   PAID = "paid",
+  EDITED = "edited",
 }
 
 export const fundingRequestListQuery = z.object({
@@ -68,6 +69,25 @@ export const formatCentsAsUsd = (cents: number) =>
     cents / 100,
   );
 
+export const editableFundingRequestStatuses = [
+  FundingRequestStatus.SUBMITTED,
+  FundingRequestStatus.NEEDS_UPDATE,
+] as const;
+
+export const isEditableFundingRequestStatus = (
+  status: FundingRequestStatus | undefined,
+): boolean =>
+  !!status &&
+  (editableFundingRequestStatuses as readonly string[]).includes(status);
+
+export const fundingRequestEditSchema = fundingRequestCreateSchema
+  .omit({ semesterId: true, orgId: true })
+  .partial()
+  .extend({
+    reason: z.string().min(1, "Please provide a reason for the edit").max(500),
+  });
+export type FundingRequestEdit = z.infer<typeof fundingRequestEditSchema>;
+
 export const fundingRequestDetail = fundingRequestListItem.extend({
   description: z.string().optional(),
   updatedAt: z.iso.datetime().optional(),
@@ -80,6 +100,7 @@ export const fundingRequestHistoryEntry = z.object({
   createdBy: z.string(),
   notes: z.string().optional(),
   amountCents: z.number().int().nonnegative().optional(),
+  diff: requestEditDiff.optional(),
 });
 export const fundingRequestHistoryResponse = z.array(
   fundingRequestHistoryEntry,
