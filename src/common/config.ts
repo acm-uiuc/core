@@ -39,6 +39,7 @@ export type ConfigType = {
   ListmonkBaseUrl: string;
   ListmonkUsername: string;
   PaidMemberListmonkLists: number[];
+  RampApiBaseUrl: string;
 };
 
 export type GenericConfigType = {
@@ -167,6 +168,7 @@ const environmentConfig: EnvironmentConfigType = {
     ListmonkBaseUrl: "https://listmonk.acm.illinois.edu",
     ListmonkUsername: "coreapiqa",
     PaidMemberListmonkLists: [16],
+    RampApiBaseUrl: "https://demo-api.ramp.com",
   },
   prod: {
     UserFacingUrl: "https://core.acm.illinois.edu",
@@ -213,6 +215,7 @@ const environmentConfig: EnvironmentConfigType = {
     ListmonkBaseUrl: "https://listmonk.acm.illinois.edu",
     ListmonkUsername: "coreapiprod",
     PaidMemberListmonkLists: [4, 17],
+    RampApiBaseUrl: "https://api.ramp.com",
   },
 };
 
@@ -236,6 +239,9 @@ export type SecretConfig = {
   store_stripe_endpoint_secret: string;
   cloudflare_infra_team_group_id?: string;
   cloudflare_member_config?: string;
+  ramp_client_id?: string;
+  ramp_client_secret?: string;
+  ramp_credits_enabled?: boolean;
 };
 
 const roleArns = {

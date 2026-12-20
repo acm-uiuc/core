@@ -87,6 +87,26 @@ export function isConditionalCheckFailed(
   return err instanceof Error && err.name === "ConditionalCheckFailedException";
 }
 
+/**
+ * True when a DynamoDB single-item write or transaction failed specifically
+ * because a ConditionExpression evaluated to false (never for throttling,
+ * TransactionConflict, or ValidationError).
+ */
+export function isConditionFailure(err: unknown): boolean {
+  if (isConditionalCheckFailed(err)) {
+    return true;
+  }
+  if (!(err instanceof Error) || err.name !== "TransactionCanceledException") {
+    return false;
+  }
+  const reasons = (err as { CancellationReasons?: { Code?: string }[] })
+    .CancellationReasons;
+  if (Array.isArray(reasons)) {
+    return reasons.some((r) => r.Code === "ConditionalCheckFailed");
+  }
+  return err.message.includes("ConditionalCheckFailed");
+}
+
 export async function retryDynamoTransactionWithBackoff<T>(
   operation: () => Promise<T>,
   logger: ValidLoggers,

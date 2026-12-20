@@ -4,6 +4,7 @@ import {
   ScanCommand,
   TransactWriteItemsCommand,
   PutItemCommand,
+  TransactWriteItem,
 } from "@aws-sdk/client-dynamodb";
 import { marshall, unmarshall } from "@aws-sdk/util-dynamodb";
 import { withRoles, withTags } from "api/components/index.js";
@@ -12,14 +13,35 @@ import {
   createStripeLink,
   deactivateStripeLink,
   deactivateStripeProduct,
-  getPaymentMethodDescriptionString,
+  describeSupportedPaymentMethod,
   getPaymentMethodForPaymentIntent,
+  getStripeAccountIdentity,
   StripeLinkCreateParams,
-  SupportedStripePaymentMethod,
-  supportedStripePaymentMethods,
+  stripeRequestOptions,
+  deactivatePaidStripeLink,
+  enqueueSubscriberCallback,
+  notifyLinkOwner,
 } from "api/functions/stripe.js";
+import {
+  listEligibleRampFunds,
+  resolveRampIdentity,
+  validateRampTarget,
+} from "api/functions/ramp/client.js";
+import {
+  enqueueStripeLinkSettlement,
+  getStripeLinkRoute,
+  PresentationLinkEntry,
+  primaryDynamoClient,
+  recordStripeLinkPayment,
+  resolveStripeLinkForEvent,
+  routeReadClient,
+} from "api/functions/ramp/records.js";
 import { getSecretValue } from "api/plugins/auth.js";
-import { genericConfig, notificationRecipients } from "common/config.js";
+import {
+  genericConfig,
+  notificationRecipients,
+  SecretConfig,
+} from "common/config.js";
 import {
   BaseError,
   DatabaseDeleteError,
@@ -27,6 +49,8 @@ import {
   DatabaseInsertError,
   InternalServerError,
   NotFoundError,
+  ResourceConflictError,
+  ServiceUnavailableError,
   UnauthorizedError,
   ValidationError,
 } from "common/errors/index.js";
@@ -39,27 +63,42 @@ import {
   callbackRegistrationGetResponseSchema,
   callbackRegistrationPostRequestSchema,
   callbackRegistrationSchema,
+  rampFundsResponseSchema,
+  RampTarget,
 } from "common/types/stripe.js";
-import { FastifyPluginAsync } from "fastify";
+import { FastifyPluginAsync, FastifyRequest } from "fastify";
 import { FastifyZodOpenApiTypeProvider } from "fastify-zod-openapi";
 import stripe, { Stripe } from "stripe";
 import rawbody from "fastify-raw-body";
-import {
-  AvailableSQSFunctions,
-  SQSPayload,
-  StripeLinkCallbackEventType,
-} from "common/types/sqsMessage.js";
-import { SendMessageCommand, SQSClient } from "@aws-sdk/client-sqs";
+import { SQSClient } from "@aws-sdk/client-sqs";
 import * as z from "zod/v4";
-import { getAllUserEmails } from "common/utils.js";
 import {
   STRIPE_CALLBACK_REGISTRATION_PARTITION,
   STRIPE_LINK_RETENTION_DAYS,
   STRIPE_LINK_RETENTION_DAYS_QA,
 } from "common/constants.js";
 import { assertAuthenticated } from "api/authenticated.js";
+import { isConditionFailure } from "api/utils.js";
 import { maxLength } from "common/types/generic.js";
 import { randomBytes } from "crypto";
+
+const formatCurrency = (amount: number, currency: string): string =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: currency.toUpperCase(),
+  })
+    .formatToParts(amount / 100)
+    .map((val) => val.value)
+    .join("");
+
+const remoteDeadlineFor = (request: FastifyRequest): number => {
+  const now = Date.now();
+  const remaining = request.awsLambda?.context.getRemainingTimeInMillis?.();
+  return Math.min(
+    now + 12_000,
+    remaining === undefined ? now + 12_000 : now + remaining - 5_000,
+  );
+};
 
 const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
   await fastify.register(rawbody, {
@@ -67,117 +106,11 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
     global: false,
     runFirst: true,
   });
-  const enqueueSubscriberCallback = async ({
-    requestLog,
-    requestId,
-    eventId,
-    eventType,
-    linkId,
-    callbackUrl,
-    invoiceId,
-    amount,
-    currency,
-    paidInFull,
-    paymentMethod,
-    payerName,
-    payerEmail,
-  }: {
-    requestLog: { info: (msg: string) => void };
-    requestId: string;
-    eventId: string;
-    eventType: StripeLinkCallbackEventType;
-    linkId: string;
-    callbackUrl: string | undefined;
-    invoiceId: string;
-    amount: number;
-    currency: string;
-    paidInFull: boolean;
-    paymentMethod: string | null;
-    payerName: string | null;
-    payerEmail: string | null;
-  }) => {
-    if (!callbackUrl) {
-      return;
-    }
-    requestLog.info(
-      `Enqueueing ${eventType} subscriber callback for link ${linkId}`,
-    );
-    const callbackPayload: SQSPayload<AvailableSQSFunctions.StripeLinkSubscriberCallback> =
-      {
-        function: AvailableSQSFunctions.StripeLinkSubscriberCallback,
-        metadata: { initiator: eventId, reqId: requestId },
-        payload: {
-          linkId,
-          eventType,
-          eventId,
-          invoiceId,
-          amount,
-          currency,
-          paidInFull,
-          paymentMethod,
-          payerName,
-          payerEmail,
-          occurredAt: new Date().toISOString(),
-        },
-      };
+  const getSqsClient = (): SQSClient => {
     if (!fastify.sqsClient) {
       fastify.sqsClient = new SQSClient({ region: genericConfig.AwsRegion });
     }
-    await fastify.sqsClient.send(
-      new SendMessageCommand({
-        QueueUrl: fastify.environmentConfig.SqsQueueUrl,
-        MessageBody: JSON.stringify(callbackPayload),
-        MessageGroupId: "stripeLinkCallback",
-      }),
-    );
-  };
-  const notifyLinkOwner = async ({
-    requestLog,
-    requestId,
-    eventId,
-    userId,
-    subject,
-    content,
-    cc,
-  }: {
-    requestLog: { info: (msg: string) => void };
-    requestId: string;
-    eventId: string;
-    userId: string;
-    subject: string;
-    content: string;
-    cc?: string[];
-  }): Promise<string | undefined> => {
-    // Link owners are usually email addresses, but an API key is not.
-    if (!userId.includes("@")) {
-      return undefined;
-    }
-    requestLog.info(`Sending email to ${userId}...`);
-    const sqsPayload: SQSPayload<AvailableSQSFunctions.EmailNotifications> = {
-      function: AvailableSQSFunctions.EmailNotifications,
-      metadata: { initiator: eventId, reqId: requestId },
-      payload: {
-        to: getAllUserEmails(userId),
-        ...(cc ? { cc } : {}),
-        subject,
-        content,
-        callToActionButton: {
-          name: "View Your Stripe Links",
-          url: `${fastify.environmentConfig.UserFacingUrl}/stripe`,
-        },
-      },
-    };
-    if (!fastify.sqsClient) {
-      fastify.sqsClient = new SQSClient({ region: genericConfig.AwsRegion });
-    }
-    const result = await fastify.sqsClient.send(
-      new SendMessageCommand({
-        QueueUrl: fastify.environmentConfig.SqsQueueUrl,
-        MessageBody: JSON.stringify(sqsPayload),
-        MessageGroupId: "invoiceNotification",
-      }),
-    );
-    return result.MessageId || "";
+    return fastify.sqsClient;
   };
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
     "/paymentLinks",
@@ -246,9 +179,62 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
           invoiceAmountUsd: item.amount,
           createdAt: item.createdAt || null,
           callbackUrl: item.callbackUrl || undefined,
+          rampFund: item.rampFund || undefined,
         }),
       );
       reply.status(200).send(parsed);
+    }),
+  );
+  fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().get(
+    "/rampFunds",
+    {
+      schema: withRoles(
+        [AppRoles.STRIPE_LINK_CREATOR],
+        withTags(["Stripe"], {
+          summary: "List Ramp funds eligible as invoice payment destinations.",
+          response: {
+            200: {
+              description: "Eligible Ramp funds retrieved.",
+              content: {
+                "application/json": {
+                  schema: rampFundsResponseSchema,
+                },
+              },
+            },
+          },
+        }),
+      ),
+      onRequest: fastify.authorizeFromSchema,
+    },
+    assertAuthenticated(async (request, reply) => {
+      const secretConfig = fastify.secretConfig;
+      const context = {
+        secretConfig,
+        environmentConfig: fastify.environmentConfig,
+        dynamoClient: fastify.dynamoClient,
+        deadline: remoteDeadlineFor(request),
+      };
+      try {
+        const identity = await resolveRampIdentity({
+          context,
+          tokenPayload: request.tokenPayload,
+        });
+        if (!identity) {
+          reply.status(200).send({ status: "not_linked", funds: [] });
+          return;
+        }
+        const funds = await listEligibleRampFunds({ context, identity });
+        reply.status(200).send({ status: "connected", funds });
+      } catch (error) {
+        if (
+          error instanceof ServiceUnavailableError &&
+          (!secretConfig.ramp_client_id || !secretConfig.ramp_client_secret)
+        ) {
+          reply.status(200).send({ status: "unavailable", funds: [] });
+          return;
+        }
+        throw error;
+      }
     }),
   );
   fastify.withTypeProvider<FastifyZodOpenApiTypeProvider>().post(
@@ -292,20 +278,112 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
         }
       }
       const secretApiConfig = fastify.secretConfig;
+      const remoteDeadline = remoteDeadlineFor(request);
+
+      let rampTarget: RampTarget | undefined;
+      let rampFund: { id: string; displayName: string } | undefined;
+      let stripeClient: Stripe | undefined;
+      let stripeAccountId: string | undefined;
+
+      if (request.body.rampFundId) {
+        if (!request.tokenPayload) {
+          throw new UnauthorizedError({
+            message:
+              "Ramp fund selection requires an Entra-authenticated user.",
+          });
+        }
+        const context = {
+          secretConfig: secretApiConfig,
+          environmentConfig: fastify.environmentConfig,
+          dynamoClient: fastify.dynamoClient,
+          deadline: remoteDeadline,
+        };
+        const identity = await resolveRampIdentity({
+          context,
+          tokenPayload: request.tokenPayload,
+        });
+        if (!identity) {
+          throw new UnauthorizedError({
+            message: "No Ramp account is linked for this user.",
+          });
+        }
+        const fundId = request.body.rampFundId;
+        stripeClient = new Stripe(secretApiConfig.stripe_secret_key as string, {
+          maxNetworkRetries: 0,
+        });
+        // validateRampTarget applies the same eligibility and access rules as
+        // the /rampFunds listing, for just this fund. Run Stripe account lookup
+        // concurrently to avoid an extra serial round trip.
+        const [validation, accountId] = await Promise.all([
+          validateRampTarget({
+            context,
+            target: { ...identity, fundId },
+            resolvedIdentity: identity,
+          }),
+          getStripeAccountIdentity({
+            stripeClient,
+            stripeApiKey: secretApiConfig.stripe_secret_key as string,
+            dynamoClient: fastify.dynamoClient,
+            deadline: remoteDeadline,
+          }),
+        ]);
+        if (validation.status !== "eligible") {
+          // One message for every failure so fund IDs can't be probed.
+          throw new ValidationError({
+            message: "The selected Ramp fund is no longer available.",
+          });
+        }
+        stripeAccountId = accountId;
+        rampTarget = {
+          ...identity,
+          fundId,
+          fundName: validation.displayName,
+        };
+        rampFund = { id: fundId, displayName: validation.displayName };
+      }
+
       const payload: StripeLinkCreateParams = {
         ...request.body,
         createdBy: request.username,
         stripeApiKey: secretApiConfig.stripe_secret_key as string,
         statementDescriptorSuffix: maxLength("INVOICE", 7),
         delayedSettlementAllowed: true,
+        ...(stripeClient ? { stripeClient, deadline: remoteDeadline } : {}),
       };
-      const { url, linkId, priceId, productId } =
+      const { url, linkId, priceId, productId, livemode } =
         await createStripeLink(payload);
+      // Deactivate the Stripe link and product if anything after creation
+      // fails, so no payable link exists without a database record.
+      const discardStripeLink = async () => {
+        const stripeApiKey = secretApiConfig.stripe_secret_key as string;
+        const results = await Promise.allSettled([
+          deactivateStripeLink({ stripeApiKey, linkId }),
+          deactivateStripeProduct({ stripeApiKey, productId }),
+        ]);
+        for (const result of results) {
+          if (result.status === "rejected") {
+            request.log.error(
+              { err: result.reason, linkId, productId },
+              "Could not deactivate Stripe link or product after a failed create.",
+            );
+          }
+        }
+        request.log.info(`Deactivated Stripe link ${linkId}.`);
+      };
+
+      if (rampTarget && livemode !== (fastify.runEnvironment === "prod")) {
+        await discardStripeLink();
+        throw new ResourceConflictError({
+          message: "Stripe payment link mode does not match this environment.",
+        });
+      }
+
       const invoiceId = request.body.invoiceId;
       const callbackUrl = request.body.callbackUrl;
       const signingSecret = callbackUrl
         ? randomBytes(32).toString("hex")
         : undefined;
+      const createdAt = new Date().toISOString();
       const logStatement = buildAuditLogTransactPut({
         entry: {
           module: Modules.STRIPE,
@@ -316,42 +394,91 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
             : "Created Stripe payment link",
         },
       });
-      const dynamoCommand = new TransactWriteItemsCommand({
-        TransactItems: [
-          ...(logStatement ? [logStatement] : []),
-          {
-            Put: {
-              TableName: genericConfig.StripeLinksDynamoTableName,
-              Item: marshall(
-                {
-                  userId: request.username,
-                  linkId,
-                  priceId,
-                  productId,
-                  invoiceId,
-                  url,
-                  amount: request.body.invoiceAmountUsd,
-                  active: true,
-                  createdAt: new Date().toISOString(),
-                  callbackUrl,
-                  signingSecret,
-                },
-                { removeUndefinedValues: true },
-              ),
-            },
-          },
-        ],
-      });
-      try {
-        await fastify.dynamoClient.send(dynamoCommand);
-      } catch (e) {
-        await deactivateStripeLink({
-          stripeApiKey: secretApiConfig.stripe_secret_key as string,
+      const linkItem = marshall(
+        {
+          userId: request.username,
           linkId,
+          priceId,
+          productId,
+          invoiceId,
+          url,
+          amount: request.body.invoiceAmountUsd,
+          active: true,
+          createdAt,
+          callbackUrl,
+          signingSecret,
+          ...(rampFund ? { rampFund } : {}),
+        },
+        { removeUndefinedValues: true },
+      );
+      const transactItems: TransactWriteItem[] = [
+        ...(logStatement ? [logStatement] : []),
+        {
+          Put: {
+            TableName: genericConfig.StripeLinksDynamoTableName,
+            Item: linkItem,
+          },
+        },
+      ];
+      if (rampTarget) {
+        transactItems.push({
+          Put: {
+            TableName: genericConfig.StripePaymentsDynamoTableName,
+            Item: marshall(
+              {
+                primaryKey: "STRIPE_LINK_ROUTE",
+                sortKey: linkId,
+                linkId,
+                userId: request.username,
+                invoiceId,
+                amount: request.body.invoiceAmountUsd,
+                ...(priceId ? { priceId } : {}),
+                ...(productId ? { productId } : {}),
+                url,
+                createdAt,
+                ...(callbackUrl ? { callbackUrl } : {}),
+                ...(signingSecret ? { signingSecret } : {}),
+                target: rampTarget,
+                stripeAccountId: stripeAccountId as string,
+                livemode,
+              },
+              { removeUndefinedValues: true },
+            ),
+            ConditionExpression:
+              "attribute_not_exists(primaryKey) AND attribute_not_exists(sortKey)",
+          },
         });
-        fastify.log.info(
-          `Deactivated Stripe link ${linkId} due to error in writing to database.`,
+      }
+      const dynamoCommand = new TransactWriteItemsCommand({
+        TransactItems: transactItems,
+      });
+      const dynamoClientForWrite = rampTarget
+        ? primaryDynamoClient
+        : fastify.dynamoClient;
+      try {
+        await dynamoClientForWrite.send(dynamoCommand);
+      } catch (e) {
+        if (rampTarget && !isConditionFailure(e)) {
+          // Ambiguous transaction response: strong-read the immutable route
+          // with retries instead of blindly rolling back or overwriting.
+          const committed = await getStripeLinkRoute({
+            dynamoClient: routeReadClient,
+            linkId,
+            deadline: remoteDeadline,
+          });
+          if (committed) {
+            reply.status(201).send({
+              id: linkId,
+              link: url,
+              ...(signingSecret ? { signingSecret } : {}),
+            });
+            return;
+          }
+        }
+        request.log.warn(
+          `Could not write Stripe link ${linkId} to the database; deactivating it.`,
         );
+        await discardStripeLink();
         if (e instanceof BaseError) {
           throw e;
         }
@@ -713,148 +840,102 @@ const stripeRoutes: FastifyPluginAsync = async (fastify, _options) => {
       if (!request.rawBody) {
         throw new ValidationError({ message: "Could not get raw body." });
       }
-      const secretApiConfig =
-        (await getSecretValue(
-          fastify.secretsManagerClient,
-          genericConfig.ConfigSecretName,
-        )) || {};
-      try {
-        const sig = request.headers["stripe-signature"];
-        if (!sig || typeof sig !== "string") {
-          throw new Error("Missing or invalid Stripe signature");
-        }
-        if (!secretApiConfig) {
-          throw new InternalServerError({
-            message: "Could not connect to Stripe.",
-          });
-        }
-        event = stripe.webhooks.constructEvent(
-          request.rawBody,
-          sig,
-          secretApiConfig.stripe_links_endpoint_secret as string,
-        );
-      } catch (err: unknown) {
-        if (err instanceof BaseError) {
-          throw err;
-        }
+      let secretApiConfig = fastify.secretConfig as SecretConfig;
+      const sig = request.headers["stripe-signature"];
+      if (!sig || typeof sig !== "string") {
         throw new ValidationError({
           message: "Stripe webhook could not be validated.",
         });
       }
+      const localDevSecret =
+        fastify.runEnvironment === "dev" && !request.awsLambda
+          ? process.env.STRIPE_LINKS_ENDPOINT_SECRET
+          : undefined;
+      try {
+        event = stripe.webhooks.constructEvent(
+          request.rawBody,
+          sig,
+          localDevSecret ||
+            (secretApiConfig.stripe_links_endpoint_secret as string),
+        );
+      } catch {
+        // Only refresh from Secrets Manager on signature failure so a rotated
+        // webhook secret takes effect without a Secrets Manager RTT per event.
+        try {
+          secretApiConfig = {
+            ...fastify.secretConfig,
+            ...((await getSecretValue(
+              fastify.secretsManagerClient,
+              genericConfig.ConfigSecretName,
+            )) || {}),
+          } as SecretConfig;
+          event = stripe.webhooks.constructEvent(
+            request.rawBody,
+            sig,
+            localDevSecret ||
+              (secretApiConfig.stripe_links_endpoint_secret as string),
+          );
+        } catch (err: unknown) {
+          if (err instanceof BaseError) {
+            throw err;
+          }
+          throw new ValidationError({
+            message: "Stripe webhook could not be validated.",
+          });
+        }
+      }
       switch (event.type) {
         case "checkout.session.async_payment_failed":
-          if (event.data.object.payment_link) {
-            const eventId = event.id;
-            const paymentAmount = event.data.object.amount_total;
-            const paymentCurrency = event.data.object.currency;
-            const { email, name } = event.data.object.customer_details || {
-              email: null,
-              name: null,
-            };
-            const paymentLinkId = event.data.object.payment_link.toString();
-            if (!paymentLinkId || !paymentCurrency || !paymentAmount) {
-              request.log.info("Missing required fields.");
-              return reply
-                .code(200)
-                .send({ handled: false, requestId: request.id });
-            }
-            const response = await fastify.dynamoClient.send(
-              new QueryCommand({
-                TableName: genericConfig.StripeLinksDynamoTableName,
-                IndexName: "LinkIdIndex",
-                KeyConditionExpression: "linkId = :linkId",
-                ExpressionAttributeValues: {
-                  ":linkId": { S: paymentLinkId },
-                },
-              }),
-            );
-            if (!response) {
-              throw new DatabaseFetchError({
-                message: "Could not check for payment link in table.",
-              });
-            }
-            if (!response.Items || response.Items?.length !== 1) {
-              return reply.status(200).send({
-                handled: false,
-                requestId: request.id,
-              });
-            }
-            const unmarshalledEntry = unmarshall(response.Items[0]) as {
-              userId: string;
-              invoiceId: string;
-              amount?: number;
-              priceId?: string;
-              productId?: string;
-              callbackUrl?: string;
-              signingSecret?: string;
-            };
-            if (!unmarshalledEntry.userId || !unmarshalledEntry.invoiceId) {
-              return reply.status(200).send({
-                handled: false,
-                requestId: request.id,
-              });
-            }
-            const paidInFull = paymentAmount === unmarshalledEntry.amount;
-            const withCurrency = new Intl.NumberFormat("en-US", {
-              style: "currency",
-              currency: paymentCurrency.toUpperCase(),
-            })
-              .formatToParts(paymentAmount / 100)
-              .map((val) => val.value)
-              .join("");
-
-            // Notify link owner of failed payment
-            let queueId;
-            if (event.data.object.payment_status === "unpaid") {
-              request.log.info(
-                `Failed payment of ${withCurrency} by ${name} (${email}) for payment link ${paymentLinkId} invoice ID ${unmarshalledEntry.invoiceId}).`,
-              );
-              queueId = await notifyLinkOwner({
-                requestLog: request.log,
-                requestId: request.id,
-                eventId,
-                userId: unmarshalledEntry.userId,
-                subject: `Payment Failed for Invoice ${unmarshalledEntry.invoiceId}`,
-                content: `
-A ${paidInFull ? "full" : "partial"} payment for Invoice ${unmarshalledEntry.invoiceId} (${withCurrency} paid by ${name}, ${email}) <b>has failed.</b>
-
-Please ask the payee to try again, perhaps with a different payment method, or contact Officer Board.
-                    `,
-              });
-              await enqueueSubscriberCallback({
-                requestLog: request.log,
-                requestId: request.id,
-                eventId,
-                eventType: "payment.failed",
-                linkId: paymentLinkId,
-                callbackUrl: unmarshalledEntry.callbackUrl,
-                invoiceId: unmarshalledEntry.invoiceId,
-                amount: paymentAmount,
-                currency: paymentCurrency,
-                paidInFull,
-                paymentMethod: null,
-                payerName: name,
-                payerEmail: email,
-              });
-            }
-
-            return reply.status(200).send({
-              handled: true,
-              requestId: request.id,
-              queueId: queueId || "",
-            });
-          }
-          return reply
-            .code(200)
-            .send({ handled: false, requestId: request.id });
         case "checkout.session.async_payment_succeeded":
-        case "checkout.session.completed":
-          if (event.data.object.payment_link) {
-            const eventId = event.id;
-            const paymentAmount = event.data.object.amount_total;
-            const paymentCurrency = event.data.object.currency;
-            const paymentIntentId =
-              event.data.object.payment_intent?.toString();
+        case "checkout.session.completed": {
+          const session = event.data.object as Stripe.Checkout.Session;
+          const paymentLinkId = session.payment_link?.toString();
+          if (!paymentLinkId) {
+            return reply
+              .code(200)
+              .send({ handled: false, requestId: request.id });
+          }
+          const isFailed =
+            event.type === "checkout.session.async_payment_failed";
+          const isPaid = !isFailed && session.payment_status === "paid";
+          const paymentAmount = session.amount_total;
+          const paymentCurrency = session.currency;
+          if (!paymentCurrency || !paymentAmount) {
+            request.log.info("Missing required fields.");
+            return reply
+              .code(200)
+              .send({ handled: false, requestId: request.id });
+          }
+          const { email, name } = session.customer_details || {
+            email: null,
+            name: null,
+          };
+          const paymentIntentId = session.payment_intent?.toString();
+          const eventId = event.id;
+          const occurredAt = new Date(event.created * 1000).toISOString();
+          const remoteDeadline = remoteDeadlineFor(request);
+          const sqsClient = getSqsClient();
+          const environmentConfig = fastify.environmentConfig;
+
+          const { route, presentation, ambiguousPresentationCount } =
+            await resolveStripeLinkForEvent({
+              regionalDynamoClient: fastify.dynamoClient,
+              linkId: paymentLinkId,
+              deadline: remoteDeadline,
+            });
+          if (ambiguousPresentationCount > 1) {
+            // Retrying can't resolve this, so acknowledge and log for
+            // investigation instead of having Stripe retry for days.
+            request.log.error(
+              { linkId: paymentLinkId, itemCount: ambiguousPresentationCount },
+              "Multiple Stripe links found for webhook; not handling.",
+            );
+            return reply
+              .code(200)
+              .send({ handled: false, requestId: request.id });
+          }
+
+          if (route && isPaid) {
             if (!paymentIntentId) {
               request.log.warn(
                 "Could not find payment intent ID in webhook payload!",
@@ -863,224 +944,248 @@ Please ask the payee to try again, perhaps with a different payment method, or c
                 message: "No payment intent ID found.",
               });
             }
-            const stripeApiKey = fastify.secretConfig.stripe_secret_key;
-            const paymentMethodData = await getPaymentMethodForPaymentIntent({
-              paymentIntentId,
-              stripeApiKey,
-            });
-            const paymentMethodType =
-              paymentMethodData.type.toString() as SupportedStripePaymentMethod;
-            if (
-              !supportedStripePaymentMethods.includes(
-                paymentMethodData.type.toString() as SupportedStripePaymentMethod,
-              )
-            ) {
-              throw new InternalServerError({
-                internalLog: `Unknown payment method type ${paymentMethodData.type}!`,
-              });
-            }
-            const paymentMethodDescriptionData =
-              paymentMethodData[paymentMethodType];
-            if (!paymentMethodDescriptionData) {
-              throw new InternalServerError({
-                internalLog: `No payment method data for ${paymentMethodData.type}!`,
-              });
-            }
-            const paymentMethodString = getPaymentMethodDescriptionString({
-              paymentMethod: paymentMethodData,
-              paymentMethodType,
-            });
-            const { email, name } = event.data.object.customer_details || {
-              email: null,
-              name: null,
-            };
-            const paymentLinkId = event.data.object.payment_link.toString();
-            if (!paymentLinkId || !paymentCurrency || !paymentAmount) {
-              request.log.info("Missing required fields.");
-              return reply
-                .code(200)
-                .send({ handled: false, requestId: request.id });
-            }
-            const response = await fastify.dynamoClient.send(
-              new QueryCommand({
-                TableName: genericConfig.StripeLinksDynamoTableName,
-                IndexName: "LinkIdIndex",
-                KeyConditionExpression: "linkId = :linkId",
-                ExpressionAttributeValues: {
-                  ":linkId": { S: paymentLinkId },
-                },
-              }),
+            const stripeClient = new Stripe(
+              secretApiConfig.stripe_secret_key as string,
+              { maxNetworkRetries: 0 },
             );
-            if (!response) {
-              throw new DatabaseFetchError({
-                message: "Could not check for payment link in table.",
+            const stripeAccountId = await getStripeAccountIdentity({
+              stripeClient,
+              stripeApiKey: secretApiConfig.stripe_secret_key as string,
+              dynamoClient: fastify.dynamoClient,
+              deadline: remoteDeadline,
+            });
+            if (event.account && event.account !== stripeAccountId) {
+              throw new ResourceConflictError({
+                message:
+                  "Stripe webhook account does not match this integration.",
               });
             }
-            if (!response.Items || response.Items?.length !== 1) {
-              return reply.status(200).send({
-                handled: false,
-                requestId: request.id,
+            const key = await recordStripeLinkPayment({
+              dynamoClient: primaryDynamoClient,
+              stripeClient,
+              secretConfig: secretApiConfig,
+              session,
+              eventId,
+              occurredAt,
+              stripeAccountId,
+              livemode: event.livemode,
+              deadline: remoteDeadline,
+              route,
+            });
+            if (!key) {
+              throw new InternalServerError({
+                message:
+                  "Targeted settlement routing disappeared during payment recording.",
               });
             }
-            const unmarshalledEntry = unmarshall(response.Items[0]) as {
-              userId: string;
-              invoiceId: string;
-              amount?: number;
-              priceId?: string;
-              productId?: string;
-              callbackUrl?: string;
-              signingSecret?: string;
-            };
-            if (!unmarshalledEntry.userId || !unmarshalledEntry.invoiceId) {
-              return reply.status(200).send({
-                handled: false,
-                requestId: request.id,
-              });
-            }
-            const paidInFull = paymentAmount === unmarshalledEntry.amount;
-            const withCurrency = new Intl.NumberFormat("en-US", {
-              style: "currency",
-              currency: paymentCurrency.toUpperCase(),
-            })
-              .formatToParts(paymentAmount / 100)
-              .map((val) => val.value)
-              .join("");
+            // The queue worker does the settlement, so only one worker runs it.
+            await enqueueStripeLinkSettlement({
+              sqsClient,
+              environmentConfig,
+              key,
+              metadata: { initiator: eventId, reqId: request.id },
+              deadline: remoteDeadline,
+            });
+            return reply.status(200).send({
+              handled: true,
+              requestId: request.id,
+            });
+          }
 
-            // Notify link owner of payment
-            let queueId;
-            if (event.data.object.payment_status === "unpaid") {
-              request.log.info(
-                `Pending payment of ${withCurrency} by ${name} (${email}) for payment link ${paymentLinkId} invoice ID ${unmarshalledEntry.invoiceId}). Invoice was tentatively paid ${paidInFull ? "in full." : "partially."}`,
-              );
-              queueId = await notifyLinkOwner({
-                requestLog: request.log,
-                requestId: request.id,
-                eventId,
-                userId: unmarshalledEntry.userId,
-                subject: `Payment Pending for Invoice ${unmarshalledEntry.invoiceId}`,
-                content: `
-ACM @ UIUC has received intent of ${paidInFull ? "full" : "partial"} payment for Invoice ${unmarshalledEntry.invoiceId} (${withCurrency} paid by ${name}, ${email}).
+          const entry: PresentationLinkEntry | undefined =
+            route ?? presentation;
+          if (!entry) {
+            // Not one of our links (e.g. created in the Stripe dashboard), or
+            // its record has expired. Retrying won't change that.
+            request.log.warn(
+              { linkId: paymentLinkId },
+              "No Stripe link record found for webhook; not handling.",
+            );
+            return reply.status(200).send({
+              handled: false,
+              requestId: request.id,
+            });
+          }
+          if (!entry.userId || !entry.invoiceId) {
+            return reply.status(200).send({
+              handled: false,
+              requestId: request.id,
+            });
+          }
+          const paidInFull = paymentAmount === entry.amount;
+          const withCurrency = formatCurrency(paymentAmount, paymentCurrency);
+          const stripeApiKey = secretApiConfig.stripe_secret_key as string;
+          let queueId;
 
-The payee has used a payment method which does not settle funds immediately. Therefore, ACM @ UIUC is still waiting for funds to settle and <b>no services should be performed until the funds settle.</b>
+          if (isFailed) {
+            request.log.info(
+              `Failed payment of ${withCurrency} by ${name} (${email}) for payment link ${paymentLinkId} invoice ID ${entry.invoiceId}).`,
+            );
+            queueId = await notifyLinkOwner({
+              sqsClient,
+              environmentConfig,
+              requestLog: request.log,
+              requestId: request.id,
+              eventId,
+              userId: entry.userId,
+              subject: `Payment Failed for Invoice ${entry.invoiceId}`,
+              content: `
+A ${paidInFull ? "full" : "partial"} payment for Invoice ${entry.invoiceId} (${withCurrency} paid by ${name}, ${email}) <b>has failed.</b>
 
-Please contact Officer Board with any questions.
+Please ask the payee to try again, perhaps with a different payment method, or contact Officer Board.
                     `,
-              });
-              await enqueueSubscriberCallback({
-                requestLog: request.log,
-                requestId: request.id,
-                eventId,
-                eventType: "payment.pending",
-                linkId: paymentLinkId,
-                callbackUrl: unmarshalledEntry.callbackUrl,
-                invoiceId: unmarshalledEntry.invoiceId,
-                amount: paymentAmount,
-                currency: paymentCurrency,
-                paidInFull,
-                paymentMethod: paymentMethodString ?? null,
-                payerName: name,
-                payerEmail: email,
-              });
-            } else {
-              request.log.info(
-                `Registered payment of ${withCurrency} by ${name} (${email}) for payment link ${paymentLinkId} invoice ID ${unmarshalledEntry.invoiceId}). Invoice was paid ${paidInFull ? "in full." : "partially."}`,
-              );
-              queueId = await notifyLinkOwner({
-                requestLog: request.log,
-                requestId: request.id,
-                eventId,
-                userId: unmarshalledEntry.userId,
-                cc: [notificationRecipients[fastify.runEnvironment].Treasurer],
-                subject: `Payment received for Invoice ${unmarshalledEntry.invoiceId}`,
-                content: `
-ACM @ UIUC has received ${paidInFull ? "full" : "partial"} payment for Invoice ${unmarshalledEntry.invoiceId} (${withCurrency} paid by ${name}, ${email}).
-
-${paymentMethodString ? `\nPayment method: ${paymentMethodString}.\n` : ""}
-
-${paidInFull ? "\nThis invoice should now be considered settled.\n" : ""}
-Please contact Officer Board with any questions.`,
-              });
-              await enqueueSubscriberCallback({
-                requestLog: request.log,
-                requestId: request.id,
-                eventId,
-                eventType: "payment.succeeded",
-                linkId: paymentLinkId,
-                callbackUrl: unmarshalledEntry.callbackUrl,
-                invoiceId: unmarshalledEntry.invoiceId,
-                amount: paymentAmount,
-                currency: paymentCurrency,
-                paidInFull,
-                paymentMethod: paymentMethodString ?? null,
-                payerName: name,
-                payerEmail: email,
-              });
-              // If full payment is done, disable the link
-              if (paidInFull) {
-                request.log.debug("Paid in full, disabling link.");
-                const logStatement = buildAuditLogTransactPut({
-                  entry: {
-                    module: Modules.STRIPE,
-                    actor: eventId,
-                    target: `Link ${paymentLinkId} | Invoice ${unmarshalledEntry.invoiceId}`,
-                    message:
-                      "Disabled Stripe payment link as payment was made in full.",
-                  },
-                });
-                const dynamoCommand = new TransactWriteItemsCommand({
-                  TransactItems: [
-                    ...(logStatement ? [logStatement] : []),
-                    {
-                      Update: {
-                        TableName: genericConfig.StripeLinksDynamoTableName,
-                        Key: {
-                          userId: { S: unmarshalledEntry.userId },
-                          linkId: { S: paymentLinkId },
-                        },
-                        UpdateExpression:
-                          "SET active = :new_val, expiresAt = :ttl",
-                        ConditionExpression: "active = :old_val",
-                        ExpressionAttributeValues: {
-                          ":new_val": { BOOL: false },
-                          ":old_val": { BOOL: true },
-                          ":ttl": {
-                            N: (
-                              Math.floor(Date.now() / 1000) +
-                              86400 * STRIPE_LINK_RETENTION_DAYS
-                            ).toString(),
-                          },
-                        },
-                      },
-                    },
-                  ],
-                });
-                if (unmarshalledEntry.productId) {
-                  request.log.debug(
-                    `Deactivating Stripe product ${unmarshalledEntry.productId}`,
-                  );
-                  await deactivateStripeProduct({
-                    stripeApiKey: secretApiConfig.stripe_secret_key as string,
-                    productId: unmarshalledEntry.productId,
-                  });
-                }
-                request.log.debug(`Deactivating Stripe link ${paymentLinkId}`);
-                await deactivateStripeLink({
-                  stripeApiKey: secretApiConfig.stripe_secret_key as string,
-                  linkId: paymentLinkId,
-                });
-                await fastify.dynamoClient.send(dynamoCommand);
-              }
-            }
-
+              deadline: remoteDeadline,
+            });
+            await enqueueSubscriberCallback({
+              sqsClient,
+              environmentConfig,
+              requestLog: request.log,
+              requestId: request.id,
+              eventId,
+              eventType: "payment.failed",
+              linkId: paymentLinkId,
+              callbackUrl: entry.callbackUrl,
+              invoiceId: entry.invoiceId,
+              amount: paymentAmount,
+              currency: paymentCurrency,
+              paidInFull,
+              paymentMethod: null,
+              payerName: name,
+              payerEmail: email,
+              occurredAt,
+              deadline: remoteDeadline,
+            });
             return reply.status(200).send({
               handled: true,
               requestId: request.id,
               queueId: queueId || "",
             });
           }
-          return reply
-            .code(200)
-            .send({ handled: false, requestId: request.id });
+
+          if (!paymentIntentId) {
+            request.log.warn(
+              "Could not find payment intent ID in webhook payload!",
+            );
+            throw new ValidationError({
+              message: "No payment intent ID found.",
+            });
+          }
+          const stripeClient = new Stripe(stripeApiKey, {
+            maxNetworkRetries: 0,
+          });
+          const paymentMethodString = describeSupportedPaymentMethod(
+            await getPaymentMethodForPaymentIntent({
+              paymentIntentId,
+              stripeApiKey,
+              stripeClient,
+              requestOptions: stripeRequestOptions(remoteDeadline),
+            }),
+          );
+
+          if (isPaid) {
+            request.log.info(
+              `Registered payment of ${withCurrency} by ${name} (${email}) for payment link ${paymentLinkId} invoice ID ${entry.invoiceId}). Invoice was paid ${paidInFull ? "in full." : "partially."}`,
+            );
+            queueId = await notifyLinkOwner({
+              sqsClient,
+              environmentConfig,
+              requestLog: request.log,
+              requestId: request.id,
+              eventId,
+              userId: entry.userId,
+              cc: [notificationRecipients[fastify.runEnvironment].Treasurer],
+              subject: `Payment received for Invoice ${entry.invoiceId}`,
+              content: `
+ACM @ UIUC has received ${paidInFull ? "full" : "partial"} payment for Invoice ${entry.invoiceId} (${withCurrency} paid by ${name}, ${email}).
+
+${paymentMethodString ? `\nPayment method: ${paymentMethodString}.\n` : ""}
+
+${paidInFull ? "\nThis invoice should now be considered settled.\n" : ""}
+Please contact Officer Board with any questions.`,
+              deadline: remoteDeadline,
+            });
+            await enqueueSubscriberCallback({
+              sqsClient,
+              environmentConfig,
+              requestLog: request.log,
+              requestId: request.id,
+              eventId,
+              eventType: "payment.succeeded",
+              linkId: paymentLinkId,
+              callbackUrl: entry.callbackUrl,
+              invoiceId: entry.invoiceId,
+              amount: paymentAmount,
+              currency: paymentCurrency,
+              paidInFull,
+              paymentMethod: paymentMethodString ?? null,
+              payerName: name,
+              payerEmail: email,
+              occurredAt,
+              deadline: remoteDeadline,
+            });
+            if (paidInFull) {
+              request.log.debug("Paid in full, disabling link.");
+              await deactivatePaidStripeLink({
+                dynamoClient: fastify.dynamoClient,
+                stripeClient,
+                entry: {
+                  userId: entry.userId,
+                  linkId: paymentLinkId,
+                  invoiceId: entry.invoiceId,
+                  productId: entry.productId,
+                },
+                eventId,
+                requestLog: request.log,
+                deadline: remoteDeadline,
+              });
+            }
+          } else {
+            request.log.info(
+              `Pending payment of ${withCurrency} by ${name} (${email}) for payment link ${paymentLinkId} invoice ID ${entry.invoiceId}). Invoice was tentatively paid ${paidInFull ? "in full." : "partially."}`,
+            );
+            queueId = await notifyLinkOwner({
+              sqsClient,
+              environmentConfig,
+              requestLog: request.log,
+              requestId: request.id,
+              eventId,
+              userId: entry.userId,
+              subject: `Payment Pending for Invoice ${entry.invoiceId}`,
+              content: `
+ACM @ UIUC has received intent of ${paidInFull ? "full" : "partial"} payment for Invoice ${entry.invoiceId} (${withCurrency} paid by ${name}, ${email}).
+
+The payee has used a payment method which does not settle funds immediately. Therefore, ACM @ UIUC is still waiting for funds to settle and <b>no services should be performed until the funds settle.</b>
+
+Please contact Officer Board with any questions.
+                    `,
+              deadline: remoteDeadline,
+            });
+            await enqueueSubscriberCallback({
+              sqsClient,
+              environmentConfig,
+              requestLog: request.log,
+              requestId: request.id,
+              eventId,
+              eventType: "payment.pending",
+              linkId: paymentLinkId,
+              callbackUrl: entry.callbackUrl,
+              invoiceId: entry.invoiceId,
+              amount: paymentAmount,
+              currency: paymentCurrency,
+              paidInFull,
+              paymentMethod: paymentMethodString ?? null,
+              payerName: name,
+              payerEmail: email,
+              occurredAt,
+              deadline: remoteDeadline,
+            });
+          }
+          return reply.status(200).send({
+            handled: true,
+            requestId: request.id,
+            queueId: queueId || "",
+          });
+        }
         case "payment_intent.succeeded": {
           const intent = event.data.object as Stripe.PaymentIntent;
 
