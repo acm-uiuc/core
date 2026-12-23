@@ -95,4 +95,13 @@ const lambdaHandler = async (event: unknown, context: Context) => {
 
 export const handler = middy({
   executionMode: executionModeStreamifyResponse,
+  timeoutEarlyInMillis: 1000,
+  timeoutEarlyResponse: () => ({
+    statusCode: 504,
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store",
+    },
+    body: JSON.stringify({ error: true, message: "The request timed out." }),
+  }),
 }).handler(lambdaHandler);

@@ -47,6 +47,7 @@ import stripeRoutes from "./routes/stripe.js";
 import membershipPlugin from "./routes/membership.js";
 import roomRequestRoutes from "./routes/roomRequests.js";
 import fundingRequestRoutes from "./routes/fundingRequests.js";
+import fundingVoteRoutes from "./routes/fundingVotes.js";
 import logsPlugin from "./routes/logs.js";
 import apiKeyRoute from "./routes/apiKey.js";
 import clearSessionRoute from "./routes/clearSession.js";
@@ -400,6 +401,7 @@ Otherwise, email [infra@acm.illinois.edu](mailto:infra@acm.illinois.edu) for sup
       api.register(storeRoutes, { prefix: "/store" });
       api.register(roomRequestRoutes, { prefix: "/roomRequests" });
       api.register(fundingRequestRoutes, { prefix: "/fundingRequests" });
+      api.register(fundingVoteRoutes, { prefix: "/fundingVotes" });
       api.register(logsPlugin, { prefix: "/logs" });
       api.register(apiKeyRoute, { prefix: "/apiKey" });
       api.register(clearSessionRoute, { prefix: "/clearSession" });
@@ -420,7 +422,7 @@ Otherwise, email [infra@acm.illinois.edu](mailto:infra@acm.illinois.edu) for sup
   );
   await app.register(cors, {
     origin: app.environmentConfig.ValidCorsOrigins,
-    methods: ["GET", "HEAD", "POST", "PATCH", "DELETE"],
+    methods: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"],
     exposedHeaders: ["X-Request-Id"],
   });
 

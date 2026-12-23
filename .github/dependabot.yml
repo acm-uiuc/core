@@ -27,7 +27,8 @@ updates:
           - "minor"
           - "patch"
   - package-ecosystem: "terraform"
-    directories: ["terraform/envs/qa", "terraform/envs/prod"]
+    directories:
+      ["terraform/envs/qa", "terraform/envs/qa-voting", "terraform/envs/prod"]
     schedule:
       interval: "weekly"
     cooldown:
@@ -65,4 +66,3 @@ updates:
         update-types:
           - "minor"
           - "patch"
-

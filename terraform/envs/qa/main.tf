@@ -6,7 +6,7 @@ terraform {
     }
   }
 
-  required_version = ">= 1.2"
+  required_version = ">= 1.10"
 
   backend "s3" {
     bucket       = "427040638965-terraform-state"
@@ -52,6 +52,9 @@ locals {
   }
   DynamoReplicationRegions = toset(["us-west-2"])
   deployment_env           = "dev"
+  voting_test_environment = {
+    FUNDING_VOTE_TESTER_EMAIL = "tairanm2@illinois.edu"
+  }
 }
 
 module "dynamo" {
@@ -107,6 +110,15 @@ module "certificateIssuer" {
   SecondaryRegions = toset(["us-west-2"])
 }
 
+# The QA deployment script stops if voting resources reappear in shared state.
+removed {
+  from = module.funding_vote
+
+  lifecycle {
+    destroy = false
+  }
+}
+
 module "lambdas" {
   region                           = "us-east-2"
   source                           = "../../modules/lambdas"
@@ -117,7 +129,8 @@ module "lambdas" {
   PreviousOriginVerifyKeyExpiresAt = module.origin_verify.previous_invalid_time
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
-  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn }
+  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : var.funding_vote.core_policy }
+  AdditionalApiEnvironment         = merge(var.funding_vote.core_environment, local.voting_test_environment)
 }
 
 module "frontend" {
@@ -162,7 +175,8 @@ module "lambdas_usw2" {
   PreviousOriginVerifyKeyExpiresAt = module.origin_verify.previous_invalid_time
   LogRetentionDays                 = var.LogRetentionDays
   EmailDomain                      = var.EmailDomain
-  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn }
+  AdditionalIamPolicies            = { assets : module.assets.access_policy_arn, certIssuer : module.certificateIssuer.kms_sign_policy_arn, fundingVote : var.funding_vote.core_policy }
+  AdditionalApiEnvironment         = merge(var.funding_vote.core_environment, local.voting_test_environment)
 }
 
 module "sqs_queues_usw2" {
@@ -350,4 +364,12 @@ moved {
 moved {
   from = aws_dynamodb_table.cache
   to   = module.dynamo.aws_dynamodb_table.cache
+}
+
+output "funding_vote_intake_url" {
+  value = var.funding_vote.core_environment.FUNDING_VOTE_AUTHORITY_URL
+}
+
+output "funding_vote_jobs_queue_url" {
+  value = var.funding_vote.core_environment.FUNDING_VOTE_JOBS_QUEUE
 }

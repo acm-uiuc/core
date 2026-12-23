@@ -68,3 +68,11 @@ variable "InvoicePaymentPublicDomain" {
   type    = string
   default = "invoice.aws.qa.acmuiuc.org"
 }
+
+variable "funding_vote" {
+  description = "Core API configuration from the separate QA voting deployment."
+  type = object({
+    core_policy      = string
+    core_environment = map(string)
+  })
+}

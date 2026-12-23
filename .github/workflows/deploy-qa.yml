@@ -68,11 +68,31 @@ jobs:
             yarn-modules-${{ runner.arch }}-${{ runner.os }}-
           save: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Build funding vote proof engine and Lambda bundle
+        run: make build_funding_vote
+
+      - name: Install Python for voting protocol checks
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Test the browser Wasm and native voting service together
+        run: |
+          python -m pip install --only-binary=:all: --require-hashes -r src/fundingVote/requirements-linux-arm64.txt
+          python -m unittest discover -s src/fundingVote/tests -t src/fundingVote
+          node src/fundingVote/tests/browser_flow.mjs
+        env:
+          FUNDING_VOTE_NATIVE_BINARY: ${{ github.workspace }}/dist/fundingVote/voting-core
+          VOTE_TEST_WASM: ${{ github.workspace }}/src/ui/public/funding-vote/voting_engine_v2.wasm
+          VOTE_TEST_PYTHON: python
+          VOTE_TEST_MOCK_S3: "true"
+
       - name: Run build
         run: make build
         env:
           HUSKY: "0"
           VITE_RUN_ENVIRONMENT: dev
+          VITE_FUNDING_VOTE_ENABLED: "true"
           RunEnvironment: dev
 
       - name: Upload Build files
@@ -113,6 +133,7 @@ jobs:
         uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: 1.12.2
+          terraform_wrapper: false
 
       - name: Restore Yarn Cache
         uses: actions/cache@v5
@@ -142,6 +163,14 @@ jobs:
 
       - name: Run health check
         run: make dev_health_check
+
+      - name: Run synthetic funding vote against deployed QA
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          export VOTE_TEST_AUTHORITY_URL="$(terraform -chdir=terraform/envs/qa output -raw funding_vote_intake_url)"
+          export VOTE_TEST_QUEUE_URL="$(terraform -chdir=terraform/envs/qa output -raw funding_vote_jobs_queue_url)"
+          export VOTE_TEST_WASM="$PWD/dist_ui/funding-vote/voting_engine_v2.wasm"
+          node src/fundingVote/tests/browser_flow.mjs
 
       - name: Run live integration testing
         run: make test_live_integration

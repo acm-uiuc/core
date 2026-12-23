@@ -41,3 +41,8 @@ variable "region" {
 variable "AdditionalIamPolicies" {
   type = map(string)
 }
+
+variable "AdditionalApiEnvironment" {
+  type    = map(string)
+  default = {}
+}
